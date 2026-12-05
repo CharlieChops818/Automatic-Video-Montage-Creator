@@ -1,0 +1,82 @@
+"""EDL -> mp4 with ffmpeg: normalise each clip, concat, mix music with ducking."""
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+from .util import FFMPEG, MontageError, log, run
+
+
+def _filter(w: int, h: int, fps: int, fit: str) -> str:
+    if fit == "fill":
+        base = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+    else:
+        base = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black")
+    return f"{base},setsar=1,fps={fps}"
+
+
+def _segment(clip: dict, out: Path, w: int, h: int, fps: int, fit: str,
+             crf: int, preset: str) -> None:
+    dur = float(clip["dur"])
+    cmd = [FFMPEG, "-v", "error", "-y", "-ss", f"{max(0.0, clip['in']):.3f}",
+           "-t", f"{dur:.3f}", "-i", clip["src"]]
+    if clip.get("source_audio", True) and clip.get("has_audio", True):
+        cmd += ["-map", "0:v:0", "-map", "0:a:0",
+                "-af", f"aresample=48000,atrim=0:{dur:.3f},asetpts=N/SR/TB"]
+    else:  # silent placeholder keeps every part stream-compatible for concat
+        cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
+                "-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-vf", _filter(w, h, fps, fit), "-t", f"{dur:.3f}",
+            "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", str(out)]
+    run(cmd)
+
+
+def _finish(joined: Path, edl: dict, out: Path, opts: dict) -> None:
+    lufs = opts.get("loudness_lufs", -14)
+    music = edl.get("music")
+    if not music:
+        run([FFMPEG, "-v", "error", "-y", "-i", str(joined),
+             "-af", f"loudnorm=I={lufs}:TP=-1.5:LRA=11",
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)])
+        return
+    offset = float(music.get("offset", 0.0))
+    volume = float(music.get("volume", 0.45))
+    chain = ("[0:a]asplit=2[speech][key];"
+             f"[1:a]volume={volume}[bed];"
+             "[bed][key]sidechaincompress=threshold=0.03:ratio=8:attack=5:release=250[ducked];"
+             "[speech][ducked]amix=inputs=2:duration=first:dropout_transition=0,"
+             f"loudnorm=I={lufs}:TP=-1.5:LRA=11[mix]")
+    run([FFMPEG, "-v", "error", "-y", "-i", str(joined),
+         "-ss", f"{offset:.3f}", "-i", music["file"], "-filter_complex", chain,
+         "-map", "0:v", "-map", "[mix]", "-c:v", "copy", "-c:a", "aac",
+         "-b:a", "192k", "-ar", "48000", "-shortest", str(out)])
+
+
+def render(edl: dict, out: str | Path, crf: int = 20,
+           preset: str = "veryfast") -> Path:
+    if not edl.get("clips"):
+        raise MontageError("nothing to render")
+    opts = edl.get("render", {})
+    w, h = int(opts.get("width", 1920)), int(opts.get("height", 1080))
+    fps, fit = int(opts.get("fps", 30)), opts.get("fit", "pad")
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=str(out.parent)) as tmp:
+        parts = []
+        for i, clip in enumerate(edl["clips"]):
+            part = Path(tmp) / f"{i:03d}.mp4"
+            _segment(clip, part, w, h, fps, fit, crf, preset)
+            parts.append(part)
+            log(f"clip {i + 1}/{len(edl['clips'])} rendered")
+        listing = Path(tmp) / "concat.txt"
+        listing.write_text("".join(f"file '{p}'\n" for p in parts))
+        joined = Path(tmp) / "joined.mp4"
+        run([FFMPEG, "-v", "error", "-y", "-f", "concat", "-safe", "0",
+             "-i", str(listing), "-c", "copy", str(joined)])
+        _finish(joined, edl, out, opts)
+
+    log(f"wrote {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    return out

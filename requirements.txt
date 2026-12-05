@@ -1,0 +1,7 @@
+numpy>=1.24
+
+# ffmpeg + ffprobe must be on PATH, or set MONTAGE_FFMPEG / MONTAGE_FFPROBE.
+#
+# Optional extras, only needed for the flags that use them:
+#   pip install faster-whisper      # --asr   word timestamps, speech density
+#   pip install transformers torch  # --laugh laughter / applause detection

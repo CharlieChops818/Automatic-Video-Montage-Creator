@@ -1,0 +1,16 @@
+# generated media and caches
+cache/
+tools/
+samples_test/
+montage_out/
+*.mp4
+*.mkv
+
+# python
+__pycache__/
+*.pyc
+
+# local state
+weights.json
+feedback.jsonl
+edl.json

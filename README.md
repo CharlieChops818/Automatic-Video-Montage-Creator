@@ -1,4 +1,61 @@
 # Automatic Video Montage Editor
+
+Fork of [techie-ray/automatic-video-montage-editor](https://github.com/techie-ray/automatic-video-montage-editor).
+Two things live here:
+
+* **`montage/` — highlight pipeline (current work).** Scans footage, scores every shot on loudness,
+motion, speech and (optionally) laughter, picks the best moments under a duration budget, writes an
+editable timeline, then renders it with ffmpeg.
+* **`main.py` — the original script (legacy).** Random slices plus random music; its docs follow below.
+
+## Quick start
+
+```bash
+pip install -r requirements.txt        # numpy
+export PATH="$PWD/tools:$PATH"         # only if you fetched a portable ffmpeg
+python -m montage run ./samples --target 45 --music music/track.mp3 -o montage.mp4
+```
+
+That prints a JSON report and writes `montage.mp4` plus `edl.json` (the timeline: every clip's
+in/out points, score, signals and transcript excerpt).
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `python -m montage run <paths> --target 45` | analyze → select → critique/revise → timeline → render |
+| `python -m montage analyze <paths> --out windows.json` | dump scored candidate windows, no render |
+| `python -m montage render edl.json -o out.mp4` | render an existing timeline |
+
+Useful `run` flags: `--goal "45s vertical reel"` (duration + orientation in plain English),
+`--per-source 2` (max clips per file), `--min-dur/--max-dur`, `--asr` (Whisper speech signals),
+`--laugh` (laughter model), `--no-render`, `--cache DIR`.
+
+## How it decides
+
+1. **Probe** each file with ffprobe (duration, fps, audio, rotation).
+2. **Segment** into 4–8 s windows from ffmpeg scene cuts; long static shots are subdivided.
+3. **Signals** per window: loudness/rise from decoded PCM, motion from 6 fps grayscale frame diffs,
+   plus optional speech density and laughter probability.
+4. **Score**: features are normalised per source (10th–90th percentile), then combined with the
+   weights in `montage/score.py` (loud .35, laugh .25, motion .2, speech .1).
+5. **Select**: greedy by score density under a duration budget, max clips per source, no overlap.
+   Clips are ordered build → peak → callback.
+6. **Timeline** is saved as `edl.json`; **render** normalises each clip, concatenates, and mixes
+   music underneath with sidechain ducking plus loudness normalisation.
+
+The agent loop (`montage/agent.py`) is a plan → act → critique → revise cycle: if the cut comes up
+short of the target, it loosens the diversity and clip-length limits and re-selects.
+
+## Requirements
+
+`ffmpeg` and `ffprobe` on PATH (or `MONTAGE_FFMPEG` / `MONTAGE_FFPROBE`), Python 3.10+, numpy.
+Optional: `faster-whisper` for `--asr`, `transformers`+`torch` for `--laugh`.
+
+Tests: `python -m unittest discover -s tests -v` (the end-to-end test skips without ffmpeg).
+
+---
+
 This python program automatically create a music video montage by extracting and combining randomly selected videos. You can specify the duration of the montage and the number of videos contained in the montage.
 
 See video demo at https://www.youtube.com/watch?v=eZiSFO_i9UM&ab_channel=techie_ray
