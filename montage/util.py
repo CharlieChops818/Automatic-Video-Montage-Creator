@@ -13,12 +13,26 @@ from pathlib import Path
 FFMPEG = os.environ.get("MONTAGE_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("MONTAGE_FFPROBE", "ffprobe")
 
+ROOT = Path(__file__).resolve().parents[1]
+
 # Builds are videos; everything a build writes as data (timelines, scored windows) lives in
 # its own subfolder, so the two never mix in the output folder again.
 OUT_DIR = Path("montage_out")
 VIDEO_DIR = OUT_DIR / "video"
 JSON_DIR = OUT_DIR / "json"
 CACHE_JSON = "json"  # and the probe/scan cache keeps its JSON in one subfolder too
+
+# The cache is the expensive half of a build (a whole library takes hours to decode), so its
+# default root is the project's own folder, not the shell's working directory: a build started
+# from anywhere reads the same index instead of silently re-scanning. ``MONTAGE_CACHE`` moves
+# it. Resolved once here, like MONTAGE_FFMPEG, because a cached build looks up a cache path a
+# few times per file and resolving the default each time cost 173 us apiece.
+CACHE_DIR = Path(os.environ.get("MONTAGE_CACHE") or ROOT / "cache").expanduser().resolve()
+
+
+def cache_root(cache=None) -> Path:
+    """Absolute cache root: the argument if given, else the default resolved at import."""
+    return Path(cache).expanduser().resolve() if cache else CACHE_DIR
 
 
 class MontageError(RuntimeError):
@@ -113,9 +127,9 @@ def key(*parts) -> str:
     return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def json_dir(cache) -> Path:
+def json_dir(cache=None) -> Path:
     """The subfolder of a cache root that holds probe, scan and date JSON."""
-    return Path(cache) / CACHE_JSON
+    return cache_root(cache) / CACHE_JSON
 
 
 def load(dirpath: Path, name: str):

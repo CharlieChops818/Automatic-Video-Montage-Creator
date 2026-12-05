@@ -32,7 +32,7 @@ from pathlib import Path
 
 from . import mp4
 from .probe import VIDEO_EXT
-from .util import FFPROBE, MontageError, json_dir, load, log, run, save
+from .util import FFPROBE, MontageError, cache_root, json_dir, load, log, run, save
 
 CACHE_NAME = "dates"
 CACHE_VERSION = 2  # bumped whenever a cached column changes meaning
@@ -298,10 +298,10 @@ def _roots(roots) -> list[str]:
 class Library:
     """A folder tree scanned for capture dates and orientations, with a metadata cache."""
 
-    def __init__(self, cache: str | Path = "cache", include_exports: bool = False,
+    def __init__(self, cache: str | Path | None = None, include_exports: bool = False,
                  include_lowres: bool = False, skips: tuple[str, ...] = (),
                  workers: int = 8):
-        self.cache = Path(cache)
+        self.cache = cache_root(cache)
         self.include_exports = include_exports
         self.include_lowres = include_lowres
         self.skips = tuple(skips)

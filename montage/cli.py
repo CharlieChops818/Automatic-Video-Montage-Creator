@@ -74,7 +74,8 @@ def _gui(args) -> int:
 
 
 def _library_flags(parser) -> None:
-    parser.add_argument("--cache", default="cache")
+    parser.add_argument("--cache", default=None,
+                        help="cache root (default: the project's cache, or $MONTAGE_CACHE)")
     parser.add_argument("--orientation", default="any", choices=list(library.ORIENTATIONS),
                         help="vertical or horizontal footage only (default: any)")
     parser.add_argument("--include-exports", action="store_true", dest="include_exports",
@@ -212,7 +213,8 @@ def main(argv=None) -> int:
                      help="output file (default: montage_out/video/<months>_montage.mp4)")
     run.add_argument("--edl", default=None,
                      help="timeline file (default: montage_out/json/<name>.edl.json)")
-    run.add_argument("--cache", default="cache")
+    run.add_argument("--cache", default=None,
+                     help="cache root (default: the project's cache, or $MONTAGE_CACHE)")
     run.add_argument("--asr", action="store_true", help="Whisper speech signals")
     run.add_argument("--laugh", action="store_true", help="laughter/applause model")
     run.add_argument("--no-render", action="store_true")
@@ -224,7 +226,8 @@ def main(argv=None) -> int:
     analyze.add_argument("sources", nargs="+")
     analyze.add_argument("--out", default=None,
                          help="dump file (default: montage_out/json/windows.json)")
-    analyze.add_argument("--cache", default="cache")
+    analyze.add_argument("--cache", default=None,
+                         help="cache root (default: the project's cache, or $MONTAGE_CACHE)")
     analyze.add_argument("--asr", action="store_true")
     analyze.add_argument("--laugh", action="store_true")
     analyze.set_defaults(func=_analyze)

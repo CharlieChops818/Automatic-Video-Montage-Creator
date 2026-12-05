@@ -120,7 +120,7 @@ def listing(path: str | None, deep: bool = True, orientation: str = "any") -> di
               for p in files[:MAX_LIST]]
 
     probe = orientation not in (None, "", "any")
-    known = library.Library(cache="cache").orientation_map(
+    known = library.Library().orientation_map(
         [Path(v["path"]) for v in videos], probe=probe)
     counts = {"vertical": 0, "horizontal": 0, "unknown": 0}
     shown = []
@@ -236,7 +236,7 @@ def _check_roots(value) -> list[str]:
 def library_view(root_text, month: str | None = None, orientation: str = "any") -> dict:
     """Months and days with counts, for the Dates panel."""
     roots = _check_roots(root_text)
-    entries = library.Library(cache="cache").entries(roots)
+    entries = library.Library().entries(roots)
     months = library.month_summary(entries, orientation)
     if not months:
         return {"roots": roots, "total": 0, "months": [], "month": None, "days": [],
@@ -257,7 +257,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
     if mode not in ("day", "month"):
         raise ValueError(f"unknown mode: {mode!r}")
     roots = _check_roots(payload.get("roots") or payload.get("root") or "")
-    entries = library.Library(cache="cache").entries(roots)
+    entries = library.Library().entries(roots)
     if not entries:
         raise ValueError(f"no videos found in {', '.join(roots)}")
 
@@ -992,7 +992,7 @@ class Handler(BaseHTTPRequestHandler):
                 jobs, music = date_config(payload)
             else:
                 sources, cfg, music = job_config(payload)
-                span = library.span_of(sources, cache="cache") or "montage"
+                span = library.span_of(sources) or "montage"
                 jobs = [{"sources": sources, "cfg": cfg,
                          "out": VIDEO_DIR / f"{span}_montage.mp4",
                          "timeline": JSON_DIR / f"{span}_montage.edl.json",

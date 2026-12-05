@@ -115,6 +115,9 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   clip and setting, so two settings never overwrite each other's scan. The log says which it did
   per file (`cached` / `scanned`) and totals it (`1641 file(s) (1641 cached, 0 decoded)`), so a
   build that reuses everything never looks like a re-scan.
+* **One cache, wherever you run from** -- the cache root defaults to `<project>/cache`, not the
+  shell's working directory, so a build started from another folder reads the same index instead
+  of silently re-scanning the library; `MONTAGE_CACHE` moves it, and `--cache` overrides both.
 * Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
   re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the
   last two, `--skip GLOB` drops anything else).

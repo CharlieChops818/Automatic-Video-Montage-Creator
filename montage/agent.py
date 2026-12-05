@@ -117,7 +117,7 @@ def _analyze_file(path, cache, use_asr, use_laugh, threshold,
     return wins, ({manifest["path"]: file_words} if file_words else {}), False
 
 
-def analyze(sources, cache="cache", use_asr: bool = False, use_laugh: bool = False,
+def analyze(sources, cache=None, use_asr: bool = False, use_laugh: bool = False,
             threshold: float = 0.25, window_max: float = 8.0,
             workers: int | None = None) -> tuple[list[dict], dict]:
     """Probe + segment + signal every source, cached per file content key.
@@ -204,7 +204,7 @@ def _round_path(path, index: int, total: int) -> Path:
 
 def run(sources, cfg: dict | None = None, goal: str | None = None,
         out="montage.mp4", timeline="edl.json", music: dict | None = None,
-        cache="cache", use_asr: bool = False, use_laugh: bool = False,
+        cache=None, use_asr: bool = False, use_laugh: bool = False,
         do_render: bool = True) -> dict:
     """Analyze, then cut one montage -- or several, each from the next scoring level."""
     cfg = {**DEFAULTS, **(cfg or {})}

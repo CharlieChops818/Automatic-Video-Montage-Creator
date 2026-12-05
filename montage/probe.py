@@ -35,10 +35,9 @@ def _cached(cache, path: Path) -> dict | None:
     The JSON moved into ``cache/json/probes``; a cache written before that is still read
     from ``cache/probes``, so reorganising the folder never costs a full re-probe.
     """
-    if not cache:
-        return None
     name = key(str(path.resolve()))
-    for where in (json_dir(cache) / "probes", Path(cache) / "probes"):
+    folder = json_dir(cache)
+    for where in (folder / "probes", folder.parent / "probes"):
         saved = load(where, name)
         if isinstance(saved, dict) and saved.get("version") == CACHE_VERSION:
             return saved
@@ -46,7 +45,7 @@ def _cached(cache, path: Path) -> dict | None:
 
 
 def _remember(cache, path: Path, stamp, manifest: dict) -> None:
-    if not cache or not stamp:
+    if not stamp:
         return
     try:
         save(json_dir(cache) / "probes", key(str(path.resolve())),
@@ -56,7 +55,7 @@ def _remember(cache, path: Path, stamp, manifest: dict) -> None:
         log(f"probe cache: could not write ({exc})")
 
 
-def probe(path: str | Path, cache: str | Path | None = "cache") -> dict:
+def probe(path: str | Path, cache: str | Path | None = None) -> dict:
     """The manifest for one file, kept on disk so later montages skip ffprobe."""
     path = Path(path)
     stamp = _stamp(path)
