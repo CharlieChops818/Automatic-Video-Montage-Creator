@@ -604,9 +604,23 @@ async function browse() {
 async function post(url, payload) {
   const res = await fetch(url, { method: "POST",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json();
   if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
   return data;
+}
+
+// Start one build and keep the pane polling it; a refused request says why.
+async function runBuild(payload) {
+  $("run").disabled = true;
+  setState("starting\\u2026");
+  try {
+    await post("/api/run", payload);
+  } catch (err) {
+    $("run").disabled = false;
+    setState("error: " + err.message);
+    return;
+  }
+  poll();
 }
 
 async function start() {
@@ -620,16 +634,7 @@ async function start() {
     width, height, fit, music: $("music").value.trim(),
     montages: Number($("montages").value),
   };
-  $("run").disabled = true;
-  setState("starting\\u2026");
-  try {
-    await post("/api/run", payload);
-  } catch (err) {
-    $("run").disabled = false;
-    setState("error: " + err.message);
-    return;
-  }
-  poll();
+  runBuild(payload);
 }
 
 async function stopBuild() {
@@ -654,20 +659,10 @@ function showStale(data) {
 let timer = null;
 async function poll() {
   clearTimeout(timer);
-  let data;
   try {  // a dropped status call must never freeze the pane: keep the log, retry
-    const res = await fetch("/api/status", { cache: "no-store" });
-    if (!res.ok) throw new Error("status " + res.status);
-    data = await res.json();
+    renderStatus(await (await fetch("/api/status")).json());
   } catch (err) {
-    setState("output window lost the server, retrying... (" + err.message + ")");
-    timer = setTimeout(poll, 1500);
-    return;
-  }
-  try {
-    renderStatus(data);
-  } catch (err) {  // a bad line must not leave the pane stuck either
-    setState("output window error: " + err.message + " - retrying");
+    setState("output window not updating (" + err.message + "), retrying...");
     timer = setTimeout(poll, 1500);
   }
 }
@@ -900,16 +895,7 @@ async function buildDate(mode, day) {
     music: $("music").value.trim(),
     montages: Number($("montages").value),
   };
-  $("run").disabled = true;
-  setState("starting...");
-  try {
-    await post("/api/run", payload);
-  } catch (err) {
-    $("run").disabled = false;
-    setState("error: " + err.message);
-    return;
-  }
-  poll();
+  runBuild(payload);
 }
 
 document.addEventListener("input", saveInputs);
