@@ -23,8 +23,8 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
-from montage import (agent, edl as edlmod, gui, library, mp4, pick, probe, score,  # noqa: E402
-                     segment, selection, util)
+from montage import (agent, cli, edl as edlmod, gui, library, mp4, pick, probe,  # noqa: E402
+                     score, segment, selection, util)
 from montage import signals  # noqa: E402
 from montage.util import MontageError, have  # noqa: E402
 
@@ -856,6 +856,29 @@ class BrokenClipTest(unittest.TestCase):
         with mock.patch.object(signals, "frames", side_effect=MontageError("boom")):
             out, _ = signals.collect(manifest, wins)
         self.assertEqual(out[0]["features"]["motion"], 0.0)
+
+
+class RunSourcesTest(unittest.TestCase):
+    """`run` over a folder leaves out what day and month leave out."""
+
+    def test_a_folder_is_read_with_the_day_and_month_exclusions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            keep = [root / f"2026010{i}_120000.mp4" for i in (1, 2)]
+            dropped = [root / "local_RMyvVq9APV_720p.mp4", root / "LRV_0001.mp4",
+                       root / "dji_export_20260101120000.mp4", root / ".trashed-1700000000-x.mp4"]
+            for path in keep + dropped:
+                path.write_bytes(b"x")
+            args = types.SimpleNamespace(sources=[str(root)], cache=str(root / "cache"))
+            found = [Path(p).name for p in cli._sources(args)]
+        self.assertEqual(found, [p.name for p in keep])
+
+    def test_a_file_named_on_the_command_line_is_kept_even_if_it_would_be_excluded(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "local_RMyvVq9APV_720p.mp4"
+            clip.write_bytes(b"x")
+            args = types.SimpleNamespace(sources=[str(clip)], cache=str(Path(td) / "cache"))
+            self.assertEqual([Path(p).name for p in cli._sources(args)], [clip.name])
 
 
 class LegacyCacheTest(unittest.TestCase):

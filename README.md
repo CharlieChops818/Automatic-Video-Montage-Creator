@@ -45,7 +45,7 @@ spans months. The suffix says how it was chosen -- `_day`, `_spread`, `_vertical
 
 | Command | What it does |
 | --- | --- |
-| `python -m montage run <paths> --target 45` | analyze → select → critique/revise → timeline → render |
+| `python -m montage run <paths> --target 45` | analyze → select → critique/revise → timeline → render; folders are read with the same exclusions as `day` and `month` |
 | `python -m montage analyze <paths> [--out file]` | dump scored candidate windows to `montage_out/json/windows.json`, no render |
 | `python -m montage render edl.json -o out.mp4` | render an existing timeline |
 | `python -m montage gui` | local browser picker: choose folders and videos, then build |

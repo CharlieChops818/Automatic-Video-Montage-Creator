@@ -5,14 +5,24 @@ import argparse
 import json
 from pathlib import Path
 
-from . import agent, edl as edlmod, library, pick, probe, render as rendermod, score
+from . import agent, edl as edlmod, library, pick, render as rendermod, score
 from .util import JSON_DIR, VIDEO_DIR, MontageError, log
 
 
-def _span(sources) -> str:
-    """The month/year range of the files a build draws from, for its filename."""
-    files = [path for source in sources for path in probe.list_media(source)]
-    return library.span_of(files)
+def _sources(args) -> list[Path]:
+    """The files a build draws from.
+
+    Folders are read the way day and month read them, so LRV proxies, ``local_*_720p``
+    downloads, ``dji_export_*`` re-exports, ``.trashed-*`` files and ``Thumb`` folders
+    stay out of the cut. A file named on the command line is always used: if you point
+    at one clip deliberately, it is yours.
+    """
+    scan = library.Library(cache=args.cache)
+    found: list[Path] = []
+    for source in args.sources:
+        path = Path(source)
+        found.extend([path] if path.is_file() else scan.files([source]))
+    return list(dict.fromkeys(found))
 
 
 def _run(args) -> int:
@@ -22,10 +32,13 @@ def _run(args) -> int:
     music = None
     if args.music:
         music = {"file": str(Path(args.music)), "offset": args.music_offset, "volume": 0.45}
-    label = _span(args.sources) or "montage"
+    sources = _sources(args)
+    if not sources:
+        raise ValueError(f"nothing left in {', '.join(args.sources)}: every file is excluded")
+    label = library.span_of(sources) or "montage"
     out = Path(args.out) if args.out else VIDEO_DIR / f"{label}_montage.mp4"
     timeline = Path(args.edl) if args.edl else JSON_DIR / f"{out.stem}.edl.json"
-    report = agent.run(args.sources, cfg=cfg, goal=args.goal, out=out,
+    report = agent.run(sources, cfg=cfg, goal=args.goal, out=out,
                        timeline=timeline, music=music, cache=args.cache,
                        use_asr=args.asr, use_laugh=args.laugh,
                        do_render=not args.no_render)
