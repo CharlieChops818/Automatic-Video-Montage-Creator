@@ -35,6 +35,7 @@ from .probe import VIDEO_EXT
 from .util import FFPROBE, MontageError, load, log, run, save
 
 CACHE_NAME = "dates"
+CACHE_VERSION = 2  # bumped whenever a cached column changes meaning
 SKIP_DIRS = {"thumb", "thumbs", "thumbnail", "thumbnails"}
 ORIENTATIONS = ("any", "vertical", "square", "horizontal")
 
@@ -262,12 +263,14 @@ class Library:
 
     def _cache_rows(self) -> dict:
         data = load(self.cache, CACHE_NAME) or {}
-        rows = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+            return {}  # written by an older reading of the files: scan again
+        rows = data.get("files")
         return rows if isinstance(rows, dict) else {}
 
     def _save_cache(self, rows: dict) -> None:
         try:
-            save(self.cache, CACHE_NAME, {"version": 1, "files": rows})
+            save(self.cache, CACHE_NAME, {"version": CACHE_VERSION, "files": rows})
         except OSError as exc:  # a read-only project folder must not kill a scan
             log(f"library: could not write cache ({exc})")
 

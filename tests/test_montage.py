@@ -695,7 +695,8 @@ class NativeProbeTest(unittest.TestCase):
                 their_meta = library._probe_meta(src)
         self.assertEqual(native["key"], theirs["key"])
         self.assertEqual(native["has_audio"], theirs["has_audio"])
-        self.assertAlmostEqual(native["duration"], theirs["duration"], delta=0.05)
+        # counted the way ffmpeg counts it, so the analysis cache is keyed the same
+        self.assertAlmostEqual(native["duration"], theirs["duration"], delta=0.001)
         for field in ("width", "height", "rotation"):
             self.assertEqual(native_meta[field], their_meta[field], field)
         self.assertAlmostEqual(native_meta["duration"], their_meta["duration"], delta=0.05)
@@ -705,6 +706,25 @@ class NativeProbeTest(unittest.TestCase):
             junk = Path(td) / "broken.mp4"
             junk.write_bytes(b"this is not a container" * 4)
             self.assertIsNone(mp4.manifest(junk))
+
+    def test_the_duration_follows_the_edit_list(self):
+        """A trimmed copy carries an edit list; both readers must count the same length."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = self._sample(folder)
+            cut = folder / "trimmed.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "1", "-i", str(src),
+                            "-c", "copy", str(cut)], check=True, capture_output=True)
+            with open(cut, "rb") as fh:
+                moov = next(((s, e) for k, s, e in
+                             mp4._boxes(fh, 0, fh.seek(0, 2)) if k == "moov"), None)
+                edits = [mp4._track(fh, s, e)["edits"]
+                         for k, s, e in mp4._boxes(fh, *moov) if k == "trak"]
+            self.assertTrue(any(edits), "the trim should have written an edit list")
+            native = probe.probe(cut, folder / "c-native")
+            with mock.patch.object(mp4, "OFF", True):
+                theirs = probe.probe(cut, folder / "c-ffprobe")
+        self.assertAlmostEqual(native["duration"], theirs["duration"], delta=0.001)
 
 
 class ProbeCacheTest(unittest.TestCase):

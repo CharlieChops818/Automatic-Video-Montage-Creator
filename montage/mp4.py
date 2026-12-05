@@ -1,13 +1,18 @@
 """MP4/MOV header reader: a file's probe fields without spawning ffprobe.
 
-Only the box headers are read, so a file costs a fraction of a millisecond instead of the
+Only the box tables are read, so a file costs a couple of milliseconds instead of the
 ~16-76 ms a fresh ffprobe process costs. Anything this reader is not sure about -- a
-fragmented file with no duration, a damaged box, no video track -- comes back as ``None``
-and the caller falls back to ffprobe.
+fragmented file with no sample table, an edit list shape it does not model, a damaged
+box, no video track -- comes back as ``None`` and the caller falls back to ffprobe.
 
-The fields are the ones the scan and the build use: movie duration, coded dimensions and
+The fields are the ones the scan and the build use: duration, coded dimensions and
 display rotation (as ffprobe reports them separately), whether there is audio, and the
 movie's creation time.
+
+Duration is counted the way ffmpeg counts it rather than read from ``mvhd``: each track
+presents its sample table from its start time (an empty first edit delays the media, a
+plain edit cuts it short, a reorder delay starts it late), and the file is as long as the
+furthest track end. That agrees with ffprobe to the millisecond.
 """
 from __future__ import annotations
 
@@ -48,11 +53,11 @@ def _boxes(fh, start: int, end: int):
 
 def _payload(fh, start: int, end: int) -> bytes:
     fh.seek(start)
-    return fh.read(min(end - start, 4096))
+    return fh.read(min(end - start, 8192))
 
 
 def _timing(data: bytes):
-    """(created, timescale, duration) from an mvhd payload."""
+    """(created, timescale, duration) from an mvhd/mdhd payload."""
     if data[0:1] == b"\x01":
         if len(data) < 32:
             return None
@@ -66,6 +71,15 @@ def _timing(data: bytes):
         timescale, = struct.unpack(">I", data[12:16])
         duration, = struct.unpack(">I", data[16:20])
     return created, timescale, duration
+
+
+def _rescale(value: int, num: int, den: int) -> int:
+    """``value * num / den`` rounded to nearest, the way av_rescale() rounds."""
+    if not den:
+        return 0
+    total = value * num
+    half = den // 2
+    return (total + half) // den if total >= 0 else -((-total + half) // den)
 
 
 def _rotation(data: bytes) -> int:
@@ -82,16 +96,11 @@ def _rotation(data: bytes) -> int:
     return angle
 
 
-def _dimensions(fh, start: int, end: int):
-    """Coded width and height, from the stsd of one stbl."""
-    for kind, child_start, child_end in _boxes(fh, start, end):
-        if kind != "stsd":
-            continue
-        data = _payload(fh, child_start, child_end)
-        if len(data) < 44:
-            return None
-        return struct.unpack(">HH", data[40:44])
-    return None
+def _dimensions(data: bytes):
+    """Coded width and height from a video stsd payload."""
+    if len(data) < 44:
+        return None
+    return struct.unpack(">HH", data[40:44])
 
 
 def _handler(data: bytes) -> str:
@@ -99,21 +108,103 @@ def _handler(data: bytes) -> str:
     return data[8:12].decode("latin-1") if len(data) >= 12 else ""
 
 
+def _ticks(fh, start: int, end: int):
+    """Total sample duration, in track ticks, from a time-to-sample payload range."""
+    fh.seek(start)
+    head = fh.read(8)
+    if len(head) < 8:
+        return None
+    entries, = struct.unpack(">I", head[4:8])
+    if not entries or end - start < 8 + entries * 8:
+        return None
+    body = fh.read(entries * 8)
+    if len(body) < entries * 8:
+        return None
+    return sum(count * delta for count, delta in struct.iter_unpack(">II", body))
+
+
+def _reorder_delay(data: bytes) -> int:
+    """First composition offset of a ctts payload: how late the media starts."""
+    if len(data) < 16 or not struct.unpack(">I", data[4:8])[0]:
+        return 0
+    return struct.unpack(">i" if data[0] == 1 else ">I", data[12:16])[0]
+
+
+def _edits(fh, start: int, end: int) -> list[tuple[int, int]]:
+    """(segment length in movie ticks, media time) from an edts payload."""
+    for kind, child_start, child_end in _boxes(fh, start, end):
+        if kind != "elst":
+            continue
+        data = _payload(fh, child_start, child_end)
+        if len(data) < 8:
+            return []
+        wide = data[0] == 1
+        entries, = struct.unpack(">I", data[4:8])
+        step = 20 if wide else 12
+        if len(data) < 8 + entries * step:
+            return []
+        return [struct.unpack(">Qq" if wide else ">Ii", data[8 + i * step:8 + i * step + step - 4])
+                for i in range(entries)]
+    return []
+
+
 def _track(fh, start: int, end: int) -> dict:
-    """Handler type, display rotation and sample-table location of one trak."""
-    found = {"kind": "", "rotation": 0, "stbl": None}
+    """What this reader needs from one trak: handler, rotation, timing and tables."""
+    found = {"kind": "", "rotation": 0, "timescale": 0, "edits": [],
+             "size": None, "ticks": None, "delay": 0}
     for kind, child_start, child_end in _boxes(fh, start, end):
         if kind == "tkhd":
             found["rotation"] = _rotation(_payload(fh, child_start, child_end))
+        elif kind == "edts":
+            found["edits"] = _edits(fh, child_start, child_end)
         elif kind == "mdia":
             for inner, inner_start, inner_end in _boxes(fh, child_start, child_end):
                 if inner == "hdlr":
                     found["kind"] = _handler(_payload(fh, inner_start, inner_end))
+                elif inner == "mdhd":
+                    timing = _timing(_payload(fh, inner_start, inner_end))
+                    found["timescale"] = timing[1] if timing else 0
                 elif inner == "minf":
                     for deeper, deep_start, deep_end in _boxes(fh, inner_start, inner_end):
                         if deeper == "stbl":
-                            found["stbl"] = (deep_start, deep_end)
+                            _read_tables(fh, deep_start, deep_end, found)
     return found
+
+
+def _read_tables(fh, start: int, end: int, found: dict) -> None:
+    """Fill in the sample entry and timing tables of one stbl."""
+    for kind, child_start, child_end in _boxes(fh, start, end):
+        if kind == "stsd":
+            found["size"] = _dimensions(_payload(fh, child_start, child_end))
+        elif kind == "stts" and found["ticks"] is None:
+            found["ticks"] = _ticks(fh, child_start, child_end)
+        elif kind == "ctts" and not found["delay"]:
+            found["delay"] = _reorder_delay(_payload(fh, child_start, child_end))
+
+
+def _presented(track: dict, movie_timescale: int):
+    """(start, length) in seconds of the media this track presents, as ffmpeg counts it."""
+    ticks, timescale = track["ticks"], track["timescale"]
+    if not ticks or not timescale:
+        return None
+
+    edits = list(track["edits"])
+    start = 0
+    if edits and edits[0][1] == -1:  # empty edit: the media is delayed, not trimmed
+        start = _rescale(edits.pop(0)[0], timescale, movie_timescale)
+        if len(edits) > 1:
+            return None
+    else:
+        if len(edits) > 1:  # several cuts: an edit list shape this reader does not model
+            return None
+        if edits:
+            segment = _rescale(edits[0][0], timescale, movie_timescale)
+            if segment <= 0:
+                return None
+            ticks = min(ticks, segment)
+        else:
+            start = track["delay"]  # B-frame reorder delay
+    return start / timescale, ticks / timescale
 
 
 def manifest(path: str | Path) -> dict | None:
@@ -140,24 +231,35 @@ def _from_moov(fh, start: int, end: int) -> dict | None:
             tracks.append(_track(fh, child_start, child_end))
     if movie is None:
         return None
-    created, timescale, duration = movie
-    if not timescale or not duration:  # fragmented: the real duration lives elsewhere
+    created, movie_timescale, _ = movie
+    if not movie_timescale:
         return None
 
     video = next((t for t in tracks if t["kind"] == "vide"), None)
-    size = _dimensions(fh, *video["stbl"]) if video and video["stbl"] else None
-    if not size or not all(size):
+    if video is None or not video["size"] or not all(video["size"]):
         return None
-    width, height = size
+
+    spans = []
+    for track in tracks:
+        if track["kind"] not in ("vide", "soun"):
+            continue
+        span = _presented(track, movie_timescale)
+        if span is None:  # a track this reader cannot count
+            return None
+        spans.append(span)
+    if not spans:
+        return None
+    duration = (max(started + length for started, length in spans)
+                - min(started for started, _ in spans))
 
     taken = None
     if created > _UNIX_EPOCH_SECONDS:  # 0 exports as the Unix epoch in ffmpeg
         taken = (_EPOCH + timedelta(seconds=created)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     return {
-        "duration": round(duration / timescale, 3),
-        "width": width,
-        "height": height,
+        "duration": round(duration, 3),
+        "width": video["size"][0],
+        "height": video["size"][1],
         "rotation": video["rotation"],
         "has_audio": any(t["kind"] == "soun" for t in tracks),
         "taken": taken,

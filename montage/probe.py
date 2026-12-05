@@ -8,6 +8,7 @@ from . import mp4
 from .util import FFPROBE, file_key, key, load, log, run, save
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".mpg", ".mpeg"}
+CACHE_VERSION = 2  # bumped whenever a manifest field changes meaning
 
 
 def list_media(target: str | Path, exts=VIDEO_EXT) -> list[Path]:
@@ -29,7 +30,11 @@ def _stamp(path: Path):
 
 
 def _cached(cache, path: Path) -> dict | None:
-    return None if not cache else load(Path(cache) / "probes", key(str(path.resolve())))
+    """The saved manifest for this file, if it was written by this version."""
+    if not cache:
+        return None
+    saved = load(Path(cache) / "probes", key(str(path.resolve())))
+    return saved if isinstance(saved, dict) and saved.get("version") == CACHE_VERSION else None
 
 
 def _remember(cache, path: Path, stamp, manifest: dict) -> None:
@@ -37,7 +42,8 @@ def _remember(cache, path: Path, stamp, manifest: dict) -> None:
         return
     try:
         save(Path(cache) / "probes", key(str(path.resolve())),
-             {"size": stamp[0], "mtime": stamp[1], "manifest": manifest})
+             {"version": CACHE_VERSION, "size": stamp[0], "mtime": stamp[1],
+              "manifest": manifest})
     except OSError as exc:  # a read-only project folder must not kill a build
         log(f"probe cache: could not write ({exc})")
 
