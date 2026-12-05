@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,10 +15,26 @@ from .probe import VIDEO_EXT
 from .util import (FFMPEG, FFPROBE, JSON_DIR, VIDEO_DIR, Cancelled, cancel,
                     cancel_clear, have, log, set_log_sink)
 BINARIES = (FFMPEG, FFPROBE)  # honours MONTAGE_FFMPEG / MONTAGE_FFPROBE
+STARTED = time.time()  # when this process imported the pipeline: later edits are not live
+PACKAGE = Path(__file__).parent
 _DIALOG_LOCK = threading.Lock()
 MAX_LIST = 2000
 MAX_DIRS = 4000
 MAX_DEPTH = 6
+
+
+def stale_code(since: float = STARTED, folder: Path = PACKAGE) -> list[str]:
+    """Pipeline files edited after this process loaded them: a build still runs the old code.
+
+    Python imports the pipeline once, so editing a module under a running server changes
+    nothing until it restarts -- the trap that made a build silently use an older cache
+    layout. The page shows these names as a warning.
+    """
+    try:
+        changed = [p.name for p in Path(folder).glob("*.py") if p.stat().st_mtime > since]
+    except OSError:  # a vanished package folder is not worth an error
+        return []
+    return sorted(changed)
 
 
 def _num(value, default: float, lo: float, hi: float) -> float:
@@ -368,7 +385,8 @@ class Job:
                        for name in self.outputs if (VIDEO_DIR / name).exists()]
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
-                    "outputs": outputs, "missing": [b for b in BINARIES if not have(b)]}
+                    "outputs": outputs, "missing": [b for b in BINARIES if not have(b)],
+                    "started": STARTED, "stale": stale_code()}
 
 
 JOB = Job()
@@ -398,10 +416,13 @@ PAGE = """<!doctype html>
   video { width:100%; max-height:420px; background:#000; border-radius:8px; margin-top:10px; }
   .montage { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
   .mtitle { font-weight:600; }
+  .warn { background:#b91c1c; color:#fff; border-radius:8px; padding:8px 10px; margin:8px 0;
+    font-size:13px; }
   #sel { max-height:190px; overflow-y:auto; }
   #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:1px 0; }
 </style></head><body>
 <h1>Montage</h1>
+<div id="stale" class="warn" style="display:none"></div>
 <div class="muted">Pick one or more folders, tick the videos, build. Only video files are listed.</div>
 
 <div class="panel">
@@ -579,6 +600,15 @@ async function browse() {
   } catch (err) { setState("error: " + err.message); }
 }
 
+// One POST that returns the server's JSON or throws a message worth showing.
+async function post(url, payload) {
+  const res = await fetch(url, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  return data;
+}
+
 async function start() {
   if (!sel.size) { setState("select at least one video first"); return; }
   const [size, fit] = $("orient").value.split(":");
@@ -592,10 +622,13 @@ async function start() {
   };
   $("run").disabled = true;
   setState("starting\\u2026");
-  const res = await fetch("/api/run", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-  const data = await res.json();
-  if (!res.ok) { $("run").disabled = false; setState("error: " + (data.error || "could not start")); return; }
+  try {
+    await post("/api/run", payload);
+  } catch (err) {
+    $("run").disabled = false;
+    setState("error: " + err.message);
+    return;
+  }
   poll();
 }
 
@@ -606,10 +639,41 @@ async function stopBuild() {
   catch (err) { setState("error: " + err.message); }
 }
 
+// Warn when the code on disk is newer than the code this server imported at startup.
+function showStale(data) {
+  const box = $("stale");
+  const changed = data.stale || [];
+  if (!changed.length) { box.style.display = "none"; return; }
+  const since = data.started ? new Date(data.started * 1000).toLocaleTimeString() : "startup";
+  box.style.display = "";
+  box.textContent = "Running older code: " + changed.join(", ") + " changed after this server " +
+    "started (" + since + "), so builds still use the old pipeline. Stop it with Ctrl+C and run " +
+    "python -m montage gui again.";
+}
+
 let timer = null;
 async function poll() {
   clearTimeout(timer);
-  const data = await (await fetch("/api/status")).json();
+  let data;
+  try {  // a dropped status call must never freeze the pane: keep the log, retry
+    const res = await fetch("/api/status", { cache: "no-store" });
+    if (!res.ok) throw new Error("status " + res.status);
+    data = await res.json();
+  } catch (err) {
+    setState("output window lost the server, retrying... (" + err.message + ")");
+    timer = setTimeout(poll, 1500);
+    return;
+  }
+  try {
+    renderStatus(data);
+  } catch (err) {  // a bad line must not leave the pane stuck either
+    setState("output window error: " + err.message + " - retrying");
+    timer = setTimeout(poll, 1500);
+  }
+}
+
+function renderStatus(data) {
+  showStale(data);
   $("log").textContent = data.lines.join("\\n");
   $("log").scrollTop = $("log").scrollHeight;
   const running = data.state === "running";
@@ -665,6 +729,7 @@ async function poll() {
 
 async function checkEnv() {
   const data = await (await fetch("/api/status")).json();
+  showStale(data);
   if (data.missing && data.missing.length) {
     $("run").dataset.blocked = "1";
     $("run").disabled = true;
@@ -837,12 +902,11 @@ async function buildDate(mode, day) {
   };
   $("run").disabled = true;
   setState("starting...");
-  const res = await fetch("/api/run", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-  const data = await res.json();
-  if (!res.ok) {
+  try {
+    await post("/api/run", payload);
+  } catch (err) {
     $("run").disabled = false;
-    setState("error: " + (data.error || "could not start"));
+    setState("error: " + err.message);
     return;
   }
   poll();
@@ -850,6 +914,7 @@ async function buildDate(mode, day) {
 
 document.addEventListener("input", saveInputs);
 document.addEventListener("change", saveInputs);
+window.addEventListener("focus", checkEnv);  // re-check stale code when you come back
 loadInputs();
 renderSel();
 checkEnv();
@@ -862,6 +927,9 @@ poll();
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "montage-gui"
+    # one connection per request left a socket to race at exactly the wrong moment: the
+    # page's first status poll after a build started could fail and never retry.
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, *args) -> None:  # keep the console for pipeline output
         pass

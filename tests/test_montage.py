@@ -114,6 +114,16 @@ class EdlTest(unittest.TestCase):
 
 
 class GuiTest(unittest.TestCase):
+    def test_code_changed_after_start_is_reported_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            module = Path(td) / "agent.py"
+            module.write_text("x")
+            old = time.time() - 60
+            os.utime(module, (old, old))
+            self.assertEqual(gui.stale_code(time.time(), Path(td)), [])
+            os.utime(module, None)  # edited since this "server" started
+            self.assertEqual(gui.stale_code(old, Path(td)), ["agent.py"])
+
     def test_listing_lists_only_videos_and_recurses(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
