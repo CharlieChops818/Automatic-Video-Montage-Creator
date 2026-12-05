@@ -937,7 +937,6 @@ poll();
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "montage-gui"
-    head_only = False  # a HEAD answer: every header a GET would send, no body
     # one connection per request left a socket to race at exactly the wrong moment: the
     # page's first status poll after a build started could fail and never retry.
     protocol_version = "HTTP/1.1"
@@ -977,9 +976,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_HEAD(self) -> None:
-        """Same headers as GET without the body: what players and ``curl -I`` check first."""
-        self.head_only = True
-        self.do_GET()
+        """The headers of the matching GET, no body: what players and ``curl -I`` check first."""
+        self.do_GET()  # the body writers below skip when self.command is HEAD
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
@@ -1020,7 +1018,7 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        if not self.head_only:
+        if self.command != "HEAD":
             self.wfile.write(data)
 
     def _output(self, name: str) -> None:
@@ -1047,7 +1045,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        if self.head_only:  # HEAD: the headers above are the answer
+        if self.command == "HEAD":  # the headers above are the answer: do not open the file
             return
         left = end - start + 1
         try:
