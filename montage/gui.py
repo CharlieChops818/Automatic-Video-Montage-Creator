@@ -937,6 +937,7 @@ poll();
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "montage-gui"
+    head_only = False  # a HEAD answer: every header a GET would send, no body
     # one connection per request left a socket to race at exactly the wrong moment: the
     # page's first status poll after a build started could fail and never retry.
     protocol_version = "HTTP/1.1"
@@ -974,6 +975,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError) as exc:  # unreadable folders are a message, not a crash
             return self._json({"error": str(exc)}, 400)
         self._json({"error": "not found"}, 404)
+
+    def do_HEAD(self) -> None:
+        """Same headers as GET without the body: what players and ``curl -I`` check first."""
+        self.head_only = True
+        self.do_GET()
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
@@ -1014,7 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(data)
+        if not self.head_only:
+            self.wfile.write(data)
 
     def _output(self, name: str) -> None:
         """One montage, streamed in chunks and answered range by range.
@@ -1040,6 +1047,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        if self.head_only:  # HEAD: the headers above are the answer
+            return
         left = end - start + 1
         try:
             with path.open("rb") as fh:
