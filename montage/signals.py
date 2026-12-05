@@ -1,8 +1,13 @@
 """Tier-1 signals per window: loudness, motion, optional ASR and laughter."""
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
+
 import numpy as np
 
+from .segment import parse_scene
 from .util import FFMPEG, log, run
 
 SR = 16000
@@ -21,6 +26,36 @@ def frames(path: str, w: int = MOTION_W, h: int = MOTION_H, fps: float = MOTION_
     raw = run([FFMPEG, "-v", "error", "-i", str(path), "-an", "-vf",
                f"fps={fps},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
     return np.frombuffer(raw, dtype=np.uint8).reshape(-1, h, w)
+
+
+def scan(path: str, threshold: float = 0.25) -> tuple[list[float], np.ndarray]:
+    """Scene cuts and motion frames from a *single* decode of the file.
+
+    Both branches run exactly the filters the two-pass version ran -- ``select`` on the
+    full-resolution frames for cuts, ``fps`` + ``scale`` + gray for motion -- so windows
+    and scores are unchanged; the file is simply decoded once instead of twice.
+    """
+    # Scene metadata goes to stdout (a Windows path inside a filter argument would need
+    # escaping); the small motion frames go to a temp file.
+    handle, motion = tempfile.mkstemp(suffix=".gray", prefix="montage-motion-")
+    os.close(handle)
+    try:
+        # nullsink consumes the scene branch inside the graph: a second -map output would
+        # fail on clips where select passes no frames at all.
+        graph = ("[0:v]split=2[sc][mo];"
+                 f"[sc]select='gt(scene,{threshold})',metadata=print:file=-,nullsink;"
+                 f"[mo]fps={MOTION_FPS},scale={MOTION_W}:{MOTION_H},format=gray[mov]")
+        text = run([FFMPEG, "-v", "error", "-nostats", "-y", "-i", str(path),
+                    "-filter_complex", graph,
+                    "-map", "[mov]", "-an", "-f", "rawvideo", "-pix_fmt", "gray", motion])
+        raw = Path(motion).read_bytes()
+    finally:
+        try:
+            os.unlink(motion)
+        except OSError:
+            pass
+    gray = np.frombuffer(raw, dtype=np.uint8).reshape(-1, MOTION_H, MOTION_W)
+    return parse_scene(text.decode(errors="replace")), gray
 
 
 def transcribe(path: str, model_size: str = "distil-large-v3") -> list[dict]:
@@ -90,10 +125,15 @@ def _laugh_feats(events: list[dict], t0: float, t1: float) -> dict:
 
 
 def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
-            use_laugh: bool = False) -> tuple[list[dict], list[dict]]:
-    """Attach raw features to each window; also return word timestamps if transcribed."""
+            use_laugh: bool = False, gray: np.ndarray | None = None
+            ) -> tuple[list[dict], list[dict]]:
+    """Attach raw features to each window; also return word timestamps if transcribed.
+
+    ``gray`` lets a caller hand over motion frames it already decoded (see :func:`scan`).
+    """
     samples = audio(manifest["path"]) if manifest["has_audio"] else np.zeros(0, np.float32)
-    gray = frames(manifest["path"])
+    if gray is None:
+        gray = frames(manifest["path"])
     words = transcribe(manifest["path"]) if use_asr else []
     laughs = laugh_events(manifest["path"]) if use_laugh and manifest["has_audio"] else []
 

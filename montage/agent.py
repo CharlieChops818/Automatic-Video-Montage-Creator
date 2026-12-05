@@ -1,13 +1,19 @@
 """The agent loop: analyze -> plan -> critique -> revise -> timeline -> render."""
 from __future__ import annotations
 
+import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import edl as edlmod
 from . import probe, render as rendermod, score, segment, selection, signals
 from .util import key as hashkey, load, log, save
+
+# Decoding is cpu-bound per file, so a few files at a time keeps every core busy without
+# thrashing; results are reassembled in file order, so the plan does not change.
+WORKERS = max(1, min(4, os.cpu_count() or 1))
 
 DEFAULTS = {
     "target": 45.0, "min_dur": 2.0, "max_dur": 8.0, "per_source": 2, "tol": 0.2,
@@ -38,33 +44,53 @@ def _targets(sources) -> list:
     return [sources] if isinstance(sources, (str, Path)) else list(sources)
 
 
+def _analyze_file(path, cache, use_asr, use_laugh, threshold,
+                  window_max) -> tuple[str, list[dict], dict]:
+    """One file: probe, decode once for cuts and motion, score -- or reuse its cache."""
+    manifest = probe.probe(path)
+    cdir = Path(cache) / manifest["key"]
+    cache_key = hashkey("v2", use_asr, use_laugh, threshold, window_max,
+                        manifest["duration"])
+    cached = load(cdir, "signals")
+    if cached and cached.get("key") == cache_key:
+        log(f"cached signals for {path.name}")
+        return manifest["path"], cached["windows"], cached.get("words") or {}
+    cuts, gray = signals.scan(manifest["path"], threshold)
+    wins = segment.windows(manifest, threshold=threshold, max_dur=window_max, cuts=cuts)
+    wins, file_words = signals.collect(manifest, wins, use_asr=use_asr, use_laugh=use_laugh,
+                                       gray=gray)
+    save(cdir, "signals", {"key": cache_key, "windows": wins,
+                           "words": {manifest["path"]: file_words}})
+    return (manifest["path"], wins,
+            {manifest["path"]: file_words} if file_words else {})
+
+
 def analyze(sources, cache="cache", use_asr: bool = False, use_laugh: bool = False,
-            threshold: float = 0.25, window_max: float = 8.0) -> tuple[list[dict], dict]:
-    """Probe + segment + score every source, cached per file content key."""
+            threshold: float = 0.25, window_max: float = 8.0,
+            workers: int | None = None) -> tuple[list[dict], dict]:
+    """Probe + segment + signal every source, cached per file content key.
+
+    Each file is decoded once (see ``signals.scan``) and a few files are analyzed at a
+    time. Results are reassembled in the same sorted file order as the serial walk, so the
+    window list, its tie-breaks and the clips finally selected are unchanged.
+    """
     files = sorted({p for target in _targets(sources) for p in probe.list_media(target)},
                    key=str)
     if not files:
         raise FileNotFoundError(f"no video files found in {sources}")
 
+    count = max(1, min(int(workers or WORKERS), len(files)))
+    args = (cache, use_asr, use_laugh, threshold, window_max)
+    if count == 1:
+        results = [_analyze_file(path, *args) for path in files]
+    else:
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            results = list(pool.map(lambda path: _analyze_file(path, *args), files))
+
     windows, words = [], {}
-    for path in files:
-        manifest = probe.probe(path)
-        cdir = Path(cache) / manifest["key"]
-        cache_key = hashkey("v2", use_asr, use_laugh, threshold, window_max,
-                            manifest["duration"])
-        cached = load(cdir, "signals")
-        if cached and cached.get("key") == cache_key:
-            log(f"cached signals for {path.name}")
-            windows.extend(cached["windows"])
-            words.update(cached.get("words") or {})
-            continue
-        wins = segment.windows(manifest, threshold=threshold, max_dur=window_max)
-        wins, file_words = signals.collect(manifest, wins, use_asr=use_asr, use_laugh=use_laugh)
-        if file_words:
-            words[manifest["path"]] = file_words
-        save(cdir, "signals", {"key": cache_key, "windows": wins,
-                               "words": {manifest["path"]: file_words}})
+    for _, wins, file_words in results:
         windows.extend(wins)
+        words.update(file_words)
 
     log(f"{len(windows)} candidate windows from {len(files)} file(s)")
     return windows, words

@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import agent, edl as edlmod, render as rendermod, score
+from . import agent, edl as edlmod, library, pick, render as rendermod, score
 from .util import MontageError, log
 
 
@@ -43,6 +43,122 @@ def _gui(args) -> int:
 
     serve(args.host, args.port, not args.no_browser)
     return 0
+
+
+# ------------------------------------------------------------------ date aware flows
+
+
+def _library_flags(parser) -> None:
+    parser.add_argument("--cache", default="cache")
+    parser.add_argument("--orientation", default="any", choices=list(library.ORIENTATIONS),
+                        help="vertical or horizontal footage only (default: any)")
+    parser.add_argument("--include-exports", action="store_true", dest="include_exports",
+                        help="keep dji_export_* re-exports")
+    parser.add_argument("--include-lowres", action="store_true", dest="include_lowres",
+                        help="keep local_*_720p social downloads")
+    parser.add_argument("--skip", action="append", default=[], metavar="GLOB",
+                        help="filename glob to leave out (repeatable)")
+
+
+def _entries(args) -> list[dict]:
+    found = library.Library(cache=args.cache, include_exports=args.include_exports,
+                            include_lowres=args.include_lowres,
+                            skips=tuple(args.skip)).entries(args.roots)
+    if not found:
+        raise ValueError(f"no videos found in {', '.join(args.roots)}")
+    return found
+
+
+def _print_plan(picks: list[dict]) -> None:
+    tally = pick.counts(picks)
+    print(f"plan: {tally['picks']} file(s) over {tally['days']} day(s), "
+          f"{tally['vertical']} vertical / {tally['horizontal']} horizontal")
+    for line in pick.plan_lines(picks):
+        print(line)
+
+
+def _build(picks: list[dict], cfg: dict, args, out: Path) -> dict:
+    timeline = Path(args.edl) if getattr(args, "edl", None) else out.with_suffix(".edl.json")
+    music = None
+    if getattr(args, "music", None):
+        music = {"file": str(Path(args.music)), "offset": args.music_offset, "volume": 0.45}
+    log(f"{len(picks)} file(s) -> {out}")
+    report = agent.run([p["path"] for p in picks], cfg=cfg, out=out, timeline=timeline,
+                       music=music, cache=args.cache, do_render=not args.dry_run)
+    print(json.dumps(report, indent=1))
+    return report
+
+
+def _library(args) -> int:
+    entries = _entries(args)
+    month = library.parse_month(args.month) if args.month else None
+    table = library.census(entries, month=month, orientation=args.orientation)
+    if not table:
+        log(f"no videos for {args.month}" if month else "no videos found")
+        return 1
+    print(f"{'month':<8} {'days':>4} {'videos':>6} {'vert':>5} {'horiz':>5}")
+    for name, days in sorted(table.items()):
+        print(f"{name:<8} {len(days):>4} {sum(d['total'] for d in days.values()):>6} "
+              f"{sum(d['vertical'] for d in days.values()):>5} "
+              f"{sum(d['horizontal'] + d['square'] for d in days.values()):>5}")
+        for day, row in sorted(days.items()):
+            ready = "*" if row["total"] > 5 else " "
+            print(f"  {ready} {day} {row['total']:>5} videos  {row['vertical']:>4} vert  "
+                  f"{row['horizontal'] + row['square']:>4} horiz  {row['duration'] / 60:>6.1f} min")
+    sources = library.dates_summary(entries)
+    print("\ndates from: " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
+    print("* = more than 5 videos, ready for day mode")
+    return 0
+
+
+def _day(args) -> int:
+    entries = _entries(args)
+    picks = pick.day_picks(entries, args.date, max_clips=args.max_clips,
+                           orientation=args.orientation, force=args.force)
+    _print_plan(picks)
+    cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
+           "per_source": args.per_source, **pick.shape_for(args.orientation)}
+    out = Path(args.out) if args.out else Path("montage_out") / f"{library.parse_day(args.date)}_day.mp4"
+    _build(picks, cfg, args, out)
+    return 0
+
+
+def _month(args) -> int:
+    entries = _entries(args)
+    month = library.parse_month(args.month)
+    orientations = ["vertical", "horizontal"] if args.split_orientation else [args.orientation]
+    made = 0
+    for orientation in orientations:
+        try:
+            picks = pick.month_spread(entries, month, videos=args.videos, orientation=orientation)
+        except ValueError as exc:
+            if not args.split_orientation:
+                raise
+            log(f"{orientation}: {exc}")
+            continue
+        _print_plan(picks)
+        cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
+               "per_source": args.per_source, **pick.shape_for(orientation)}
+        if args.out and not args.split_orientation:
+            out = Path(args.out)
+        else:
+            suffix = orientation if args.split_orientation else "spread"
+            out = Path("montage_out") / f"{month}_{suffix}.mp4"
+        _build(picks, cfg, args, out)
+        made += 1
+    if not made:
+        raise ValueError(f"nothing to build for {month}")
+    return 0
+
+
+def _music_flags(parser) -> None:
+    parser.add_argument("--music")
+    parser.add_argument("--music-offset", type=float, default=0.0, dest="music_offset")
+    parser.add_argument("-o", "--out", default=None)
+    parser.add_argument("--edl", default=None)
+    parser.add_argument("--dry-run", action="store_true", dest="dry_run",
+                        help="choose files and write the timeline, render nothing")
+    parser.add_argument("--per-source", type=int, default=2, dest="per_source")
 
 
 def main(argv=None) -> int:
@@ -84,6 +200,36 @@ def main(argv=None) -> int:
     gui.add_argument("--port", type=int, default=8765)
     gui.add_argument("--no-browser", action="store_true", dest="no_browser")
     gui.set_defaults(func=_gui)
+
+    listing = sub.add_parser("library", help="census of a folder tree by month and day")
+    listing.add_argument("roots", nargs="+")
+    listing.add_argument("--month", help="limit the table to one month, e.g. 2026-11")
+    _library_flags(listing)
+    listing.set_defaults(func=_library)
+
+    day = sub.add_parser("day", help="build from a single day of footage")
+    day.add_argument("roots", nargs="+")
+    day.add_argument("--date", required=True, help="YYYY-MM-DD")
+    day.add_argument("--max-clips", type=int, default=10, dest="max_clips")
+    day.add_argument("--target", type=float, help="seconds (default: 5s per chosen file)")
+    day.add_argument("--force", action="store_true",
+                     help="build even when the day has fewer than 5 videos")
+    _library_flags(day)
+    _music_flags(day)
+    day.set_defaults(func=_day)
+
+    month = sub.add_parser("month", help="spread picks across a month for a recap")
+    month.add_argument("roots", nargs="+")
+    month.add_argument("--month", required=True, help="YYYY-MM")
+    month.add_argument("--videos", type=int, default=8,
+                       help=f"files to spread over the month ({pick.MIN_MONTH_VIDEOS}-"
+                            f"{pick.MAX_MONTH_VIDEOS}, default 8)")
+    month.add_argument("--target", type=float, help="seconds (default: 5s per chosen file)")
+    month.add_argument("--split-orientation", action="store_true", dest="split_orientation",
+                       help="write one montage for vertical clips and one for horizontal")
+    _library_flags(month)
+    _music_flags(month)
+    month.set_defaults(func=_month)
 
     args = parser.parse_args(argv)
     try:

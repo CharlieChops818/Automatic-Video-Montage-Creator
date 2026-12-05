@@ -8,6 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -19,7 +20,8 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
-from montage import agent, edl as edlmod, gui, score, selection  # noqa: E402
+from montage import agent, edl as edlmod, gui, library, pick, score, segment, selection  # noqa: E402
+from montage import signals  # noqa: E402
 from montage.util import have  # noqa: E402
 
 
@@ -116,7 +118,8 @@ class GuiTest(unittest.TestCase):
             self.assertEqual(shallow["dirs"], ["sub"])
 
             deep = gui.listing(str(root), deep=True)
-            self.assertEqual(sorted(v["rel"] for v in deep["videos"]), ["a.mp4", "sub/c.mov"])
+            self.assertEqual(sorted(Path(v["rel"]) for v in deep["videos"]),
+                             [Path("a.mp4"), Path("sub/c.mov")])
 
     def test_listing_rejects_a_missing_folder(self):
         with self.assertRaises(ValueError):
@@ -203,6 +206,24 @@ class PipelineTest(unittest.TestCase):
             self.assertAlmostEqual(float(info["format"]["duration"]),
                                    report["duration"], delta=1.0)
 
+    def test_single_decode_yields_the_same_cuts_and_frames_as_two_passes(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "v.mp4"
+            self._synth(clip, 2.0)
+            cuts, gray = signals.scan(str(clip))
+            self.assertEqual(cuts, segment.scene_cuts(str(clip)))
+            np.testing.assert_array_equal(gray, signals.frames(str(clip)))
+
+    def test_parallel_analysis_matches_serial(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "src"
+            source.mkdir()
+            for i in range(3):
+                self._synth(source / f"v{i}.mp4", 2.0 + i)
+            serial = agent.analyze([str(source)], cache=Path(td) / "c1", workers=1)
+            threaded = agent.analyze([str(source)], cache=Path(td) / "c2", workers=4)
+            self.assertEqual(serial, threaded)
+
     def test_signals_are_cached_between_runs(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td) / "src"
@@ -216,6 +237,314 @@ class PipelineTest(unittest.TestCase):
                                timeline=Path(td) / "e2.json")
             self.assertEqual(first["windows"], second["windows"])
             self.assertTrue(list(cache.rglob("signals.json")))
+
+
+def _clip(path: str, day: str = "2026-11-08", at: str = "09:00:00",
+          orientation: str = "landscape", duration: float = 10.0) -> dict:
+    """A library entry shaped like montage.library produces."""
+    return {"path": path, "name": Path(path).name, "size": 1000, "duration": duration,
+            "day": day, "month": day[:7], "hour": int(at[:2]), "time": at,
+            "date_source": "filename", "width": 1920 if orientation == "landscape" else 1080,
+            "height": 1080 if orientation == "landscape" else 1920, "ar": 1.78,
+            "orientation": orientation}
+
+
+class LibraryTest(unittest.TestCase):
+    def test_camera_filenames_carry_the_local_date(self):
+        cases = {
+            "DJI_20261108173515_0001_D.MP4": "2026-11-08 17:35:15",
+            "20240209_134025.mp4": "2024-02-09 13:40:25",
+            "VID_20250530_221838_00_023.mp4": "2025-05-30 22:18:38",
+            "dji_export_20261105_074314_1793888859784_editor.mp4": "2026-11-05 07:43:14",
+            "20250705134624_000011.MP4": "2025-07-05 13:46:24",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(library.name_date(name).strftime("%Y-%m-%d %H:%M:%S"), expected)
+
+    def test_names_without_a_date_give_none(self):
+        for name in ("local_RMyvVq9APV_720p.mp4", "IMG_1234.MOV", "20261332_120000.mp4"):
+            with self.subTest(name=name):
+                self.assertIsNone(library.name_date(name))
+
+    def test_creation_time_is_utc_and_rolls_back_to_the_local_day(self):
+        stamp = library.parse_creation("2025-12-02T00:46:00.000000Z")
+        self.assertEqual(stamp.tzinfo, timezone.utc)
+        local = library.local_when(stamp, timezone(timedelta(hours=-5)))
+        self.assertEqual(local.strftime("%Y-%m-%d %H:%M"), "2025-12-01 19:46")
+        naive = library.parse_creation("2026-11-15 22:35:15")
+        self.assertEqual(naive.strftime("%Y-%m-%d %H:%M:%S"), "2026-11-15 22:35:15")
+        self.assertIsNone(library.parse_creation("not a date"))
+
+    def test_orientation_uses_displayed_dimensions(self):
+        self.assertEqual(library.displayed_dims(1920, 1080, -90), (1080, 1920))
+        self.assertEqual(library.displayed_dims(1920, 1080, -180), (1920, 1080))
+        self.assertEqual(library.orientation_of(1080, 1920), "vertical")
+        self.assertEqual(library.orientation_of(1920, 1080), "landscape")
+        self.assertEqual(library.orientation_of(3840, 2880), "landscape")
+        self.assertEqual(library.orientation_of(1080, 1080), "square")
+        self.assertEqual(library.orientation_of(0, 0), "unknown")
+        self.assertEqual(library.orientation_of(4000, 3000), "landscape")
+
+    def test_proxies_exports_downloads_and_trash_stay_out(self):
+        self.assertEqual(library.excluded(Path(".trashed-177-20260307_121520.mp4")), "trashed")
+        self.assertEqual(library.excluded(Path("LRV_20250530_221838_01_017.mp4")), "proxy")
+        export = Path("dji_export_20261105_074314_1_editor.mp4")
+        self.assertEqual(library.excluded(export), "export")
+        self.assertIsNone(library.excluded(export, include_exports=True))
+        low = Path("local_RMyvVq9APV_720p.mp4")
+        self.assertEqual(library.excluded(low), "lowres")
+        self.assertIsNone(library.excluded(low, include_lowres=True))
+        self.assertEqual(library.excluded(Path("DJI_0001.MP4"), skips=("dji_*",)), "skip dji_*")
+        self.assertIsNone(library.excluded(Path("DJI_0001.MP4")))
+
+    def test_month_and_day_must_be_real_calendar_values(self):
+        self.assertEqual(library.parse_month("2026-11"), "2026-11")
+        self.assertEqual(library.parse_day("2026-11-08"), "2026-11-08")
+        for bad in ("2026-13", "November", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                library.parse_month(bad)
+        for bad in ("2026-11-32", "2026-11", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                library.parse_day(bad)
+
+    def test_census_counts_days_and_orientations(self):
+        entries = [_clip("/v/a.mp4", "2026-11-08"),
+                   _clip("/v/b.mp4", "2026-11-08", orientation="vertical"),
+                   _clip("/v/c.mp4", "2026-11-02", orientation="vertical")]
+        table = library.census(entries)["2026-11"]
+        self.assertEqual(table["2026-11-08"]["total"], 2)
+        self.assertEqual(table["2026-11-08"]["vertical"], 1)
+        self.assertEqual(library.census(entries, orientation="vertical")["2026-11"]["2026-11-02"]["total"], 1)
+        summary = library.month_summary(entries)
+        self.assertEqual(summary[0]["days"], 2)
+        self.assertEqual((summary[0]["total"], summary[0]["vertical"]), (3, 2))
+        self.assertEqual(library.dates_summary(entries)["filename"], 3)
+
+    def test_second_scan_reuses_the_metadata_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("20261108120000.mp4", "20261109090000.mp4"):
+                (root / name).write_bytes(b"x")
+            calls = []
+
+            def fake_probe(path):
+                calls.append(path)
+                return {"width": 1080, "height": 1920, "rotation": -90, "duration": 5.0,
+                        "taken": "2026-11-08T17:00:00.000000Z"}
+
+            with mock.patch.object(library, "_probe_meta", fake_probe):
+                lib = library.Library(cache=root / "cache", workers=2)
+                first = lib.entries([str(root)])
+                self.assertEqual(len(calls), 2)
+                second = lib.entries([str(root)])
+                self.assertEqual(len(calls), 2)  # served from cache/dates.json
+            self.assertEqual(len(first), 2)
+            self.assertEqual({e["orientation"] for e in first}, {"vertical"})
+            self.assertTrue(all(e["date_source"] == "filename" for e in first))
+
+    def test_threaded_probe_matches_serial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for i in range(6):
+                (root / f"2026110{i + 1}120000.mp4").write_bytes(b"x")
+
+            def fake_probe(path):
+                return {"width": 1920, "height": 1080, "rotation": 0, "duration": 4.0,
+                        "taken": None}
+
+            with mock.patch.object(library, "_probe_meta", fake_probe):
+                serial = library.Library(cache=root / "c1", workers=1).entries([str(root)])
+                threaded = library.Library(cache=root / "c2", workers=8).entries([str(root)])
+            self.assertEqual(serial, threaded)
+
+    def test_mtime_is_flagged_when_nothing_else_dates_the_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "clip.mp4"
+            path.write_bytes(b"x")
+            with mock.patch.object(library, "_probe_meta", lambda _p: {}):
+                entries = library.Library(cache=root / "cache").entries([str(root)])
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["date_source"], "mtime")
+
+
+class PickTest(unittest.TestCase):
+    def _day(self, count: int, orientation: str = "landscape", day: str = "2026-11-08"):
+        return [_clip(f"/v/{day}-{i}.mp4", day, f"{9 + i % 6:02d}:0{i % 6}:00", orientation)
+                for i in range(count)]
+
+    def test_day_mode_caps_and_spreads_across_hours(self):
+        day = (self._day(3) + [_clip(f"/v/afternoon-{i}.mp4", "2026-11-08", f"15:0{i}:00")
+                              for i in range(3)])
+        picks = pick.day_picks(day, "2026-11-08", max_clips=2)
+        self.assertEqual(len(picks), 2)
+        self.assertEqual({p["hour"] for p in picks}, {9, 15})
+        self.assertEqual(picks, sorted(picks, key=lambda p: p["time"]))
+
+    def test_day_mode_refuses_a_thin_day_unless_forced(self):
+        thin = self._day(2)
+        with self.assertRaises(ValueError):
+            pick.day_picks(thin, "2026-11-08")
+        self.assertEqual(len(pick.day_picks(thin, "2026-11-08", force=True)), 2)
+        with self.assertRaises(ValueError):
+            pick.day_picks(thin, "2026-11-09")
+
+    def test_day_mode_counts_the_orientation_before_the_threshold(self):
+        mixed = self._day(6) + self._day(2, orientation="vertical")
+        self.assertEqual(len(pick.day_picks(mixed, "2026-11-08", max_clips=10)), 8)
+        with self.assertRaises(ValueError):
+            pick.day_picks(mixed, "2026-11-08", orientation="vertical")
+        forced = pick.day_picks(mixed, "2026-11-08", orientation="vertical", force=True)
+        self.assertEqual({p["orientation"] for p in forced}, {"vertical"})
+
+    def _month(self, day_counts, orientation="landscape"):
+        entries = []
+        for day, count in day_counts.items():
+            entries.extend(self._day(count, orientation, day))
+        return entries
+
+    def test_month_mode_deals_one_per_day_before_seconds(self):
+        entries = self._month({"2026-11-01": 11, "2026-11-02": 2, "2026-11-05": 2,
+                               "2026-11-06": 6, "2026-11-07": 6, "2026-11-08": 36,
+                               "2026-11-14": 3, "2026-11-21": 4, "2026-11-28": 24})
+        picks = pick.month_spread(entries, "2026-11", videos=8)
+        self.assertEqual(len(picks), 8)
+        self.assertEqual(len({p["day"] for p in picks}), 8)
+        self.assertEqual(len(pick.month_spread(entries, "2026-11", videos=20)), 20)
+
+    def test_month_mode_shares_evenly_then_weights_the_heaviest_day(self):
+        entries = self._month({"2026-11-01": 2, "2026-11-02": 2,
+                               "2026-11-03": 2, "2026-11-04": 20})
+        even = pick.month_spread(entries, "2026-11", videos=8)
+        per_day = {day: sum(1 for p in even if p["day"] == day)
+                   for day in ("2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04")}
+        self.assertEqual(per_day, {"2026-11-01": 2, "2026-11-02": 2,
+                                  "2026-11-03": 2, "2026-11-04": 2})
+        heavier = pick.month_spread(entries, "2026-11", videos=9)
+        self.assertEqual(sum(1 for p in heavier if p["day"] == "2026-11-04"), 3)
+        self.assertEqual(sum(1 for p in heavier if p["day"] == "2026-11-01"), 2)
+
+    def test_month_mode_is_reproducible_and_orientation_aware(self):
+        entries = (self._month({"2026-11-01": 6, "2026-11-02": 6})
+                   + self._month({"2026-11-01": 6, "2026-11-02": 6}, "vertical"))
+        first = pick.month_spread(entries, "2026-11", videos=6, seed=3)
+        again = pick.month_spread(entries, "2026-11", videos=6, seed=3)
+        self.assertEqual([p["path"] for p in first], [p["path"] for p in again])
+        vertical = pick.month_spread(entries, "2026-11", videos=6, orientation="vertical")
+        self.assertEqual({p["orientation"] for p in vertical}, {"vertical"})
+
+    def test_month_mode_rejects_counts_outside_the_range(self):
+        entries = self._month({"2026-11-01": 6, "2026-11-02": 6})
+        for videos in (4, 21):
+            with self.subTest(videos=videos), self.assertRaises(ValueError):
+                pick.month_spread(entries, "2026-11", videos=videos)
+        with self.assertRaises(ValueError):
+            pick.month_spread(entries, "2026-12", videos=6)
+
+    def test_shape_follows_the_orientation(self):
+        self.assertEqual(pick.shape_for("vertical"),
+                         {"width": 1080, "height": 1920, "fit": "fill"})
+        self.assertEqual(pick.shape_for("horizontal"),
+                         {"width": 1920, "height": 1080, "fit": "pad"})
+
+
+class GuiDatesTest(unittest.TestCase):
+    def test_pick_folder_returns_the_chosen_directory(self):
+        root = mock.MagicMock()
+        dialog = types.SimpleNamespace(askdirectory=lambda **kw: r"C:\videos")
+        fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
+        with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
+            self.assertEqual(gui._pick_folder(), r"C:\videos")
+        root.destroy.assert_called()                               # window closed
+        self.assertTrue(gui._DIALOG_LOCK.acquire(blocking=False))  # lock released
+        gui._DIALOG_LOCK.release()
+
+    def test_pick_folder_reports_a_cancelled_dialog(self):
+        root = mock.MagicMock()
+        dialog = types.SimpleNamespace(askdirectory=lambda **kw: "")
+        fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
+        with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
+            self.assertIsNone(gui._pick_folder())
+
+    def test_listing_hydrates_orientation_without_probing_when_any(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.mp4").write_bytes(b"x")
+            (root / "sub").mkdir()
+            (root / "sub" / "b.mp4").write_bytes(b"x")
+            data = gui.listing(str(root), deep=True)
+            self.assertEqual(len(data["videos"]), 2)
+            self.assertEqual(data["counts"]["unknown"], 2)
+            self.assertEqual(gui.listing(str(root), deep=True)["videos"], data["videos"])
+
+    def test_listing_flags_excluded_files_but_still_shows_them(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "LRV_20250530_221838_01_017.mp4").write_bytes(b"x")
+            (root / "VID_20250530_221838_01_017.mp4").write_bytes(b"x")
+            data = gui.listing(str(root), deep=False)
+        flags = {v["name"]: v["excluded"] for v in data["videos"]}
+        self.assertEqual(flags["LRV_20250530_221838_01_017.mp4"], "proxy")
+        self.assertIsNone(flags["VID_20250530_221838_01_017.mp4"])
+
+    def test_orientation_filter_keeps_only_known_matches(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.mp4").write_bytes(b"x")
+            known = {str(root / "a.mp4"): "vertical"}
+            with mock.patch.object(library.Library, "orientation_map", return_value=known):
+                vertical = gui.listing(str(root), deep=False, orientation="vertical")
+                horizontal = gui.listing(str(root), deep=False, orientation="horizontal")
+            self.assertEqual([v["name"] for v in vertical["videos"]], ["a.mp4"])
+            self.assertEqual(horizontal["videos"], [])
+
+    def test_date_config_builds_a_day_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            entries = [_clip(f"/v/{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00") for i in range(6)]
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, music = gui.date_config({"mode": "day", "roots": [td],
+                                               "date": "2026-11-08", "max_clips": 4})
+        self.assertIsNone(music)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(len(jobs[0]["sources"]), 4)
+        self.assertEqual(jobs[0]["cfg"]["target"], 20.0)
+        self.assertTrue(str(jobs[0]["out"]).endswith("2026-11-08_day.mp4"))
+
+    def test_date_config_split_writes_one_job_per_orientation(self):
+        with tempfile.TemporaryDirectory() as td:
+            entries = ([_clip(f"/v/v{i}.mp4", "2026-11-0{i + 1}", orientation="vertical")
+                        for i in range(6)]
+                       + [_clip(f"/v/h{i}.mp4", "2026-11-0{i + 1}")
+                          for i in range(6)])
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, _ = gui.date_config({"mode": "month", "roots": [td], "month": "2026-11",
+                                          "videos": 6, "split": True})
+        names = [Path(job["out"]).name for job in jobs]
+        self.assertEqual(names, ["2026-11_vertical.mp4", "2026-11_horizontal.mp4"])
+        self.assertEqual(jobs[0]["cfg"]["height"], 1920)
+        self.assertEqual(jobs[1]["cfg"]["width"], 1920)
+
+    def test_date_config_rejects_a_bad_month_and_missing_folders(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                gui.date_config({"mode": "month", "roots": [td], "month": "2026-13"})
+            with self.assertRaises(ValueError):
+                gui.date_config({"mode": "day", "roots": [str(Path(td) / "nope")],
+                                 "date": "2026-11-08"})
+            with self.assertRaises(ValueError):
+                gui.date_config({"mode": "week", "roots": [td], "date": "2026-11-08"})
+
+    def test_library_view_summarises_months_and_days(self):
+        with tempfile.TemporaryDirectory() as td:
+            entries = [_clip(f"/v/{i}.mp4", "2026-11-08") for i in range(6)]
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                view = gui.library_view(td)
+        self.assertEqual(view["total"], 6)
+        self.assertEqual(view["month"], "2026-11")
+        self.assertEqual(view["months"][0]["days"], 1)
+        self.assertEqual(view["days"][0]["total"], 6)
+        self.assertEqual(view["date_sources"]["filename"], 6)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,40 @@ folder on the machine. It needs `tkinter` (python.org and Microsoft Store instal
 check with `python -c "import tkinter"`) and a desktop session, and says so when either is missing.
 The dialog is modal to its request, so the page reads *opening dialog…* until you close it.
 
+## Days and months
+
+Two date-aware modes curate *files* first; the pipeline then cuts the best seconds inside them.
+
+```bash
+python -m montage library ./footage --month 2026-11          # census: days, counts, orientation split
+python -m montage day ./footage --date 2026-11-08 --max-clips 10
+python -m montage month ./footage --month 2026-11 --videos 8
+python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
+```
+
+* **Day mode** uses one day's footage and refuses a day with fewer than 5 videos unless
+  `--force`. Picks rotate through capture hours, so ten clips from a 36-clip day come from
+  across the day rather than one burst.
+* **Month mode** deals 5-20 picks (`--videos`, default 8) across the month's shooting days: one
+  per day before any day gets a second, the rest to the days with the most footage. `--seed`
+  makes a plan reproducible. `--target` defaults to 5s per chosen file.
+* **Orientation** comes from displayed dimensions -- portrait clips are often coded 1920x1080
+  with a -90 rotation, so width and height are swapped for quarter turns. `--orientation
+  vertical|horizontal` filters; `--split-orientation` writes `2026-11_vertical.mp4` and
+  `2026-11_horizontal.mp4` from one run, and vertical picks default to 1080x1920 fill.
+* **Dates** are read from filenames first (`DJI_YYYYMMDDHHMMSS`, `YYYYMMDD_HHMMSS`,
+  `VID_YYYYMMDD_*`), then the container's `creation_time` converted from UTC to local time,
+  then mtime as a flagged last resort. Folder names are never trusted. The first scan probes
+  every file and caches the results in `cache/dates.json`; later scans are instant.
+* Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
+  re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the
+  last two, `--skip GLOB` drops anything else).
+* `--dry-run` prints the plan and writes the timeline without rendering.
+
+In the browser GUI the picker gains *Choose folder...* / *Select entire folder* and an
+orientation filter, and a Dates panel lists months and days with counts, a *Day montage* button
+per day and *Spread across month*.
+
 ## How it decides
 
 1. **Probe** each file with ffprobe (duration, fps, audio, rotation).

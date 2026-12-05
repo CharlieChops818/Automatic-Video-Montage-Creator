@@ -11,13 +11,8 @@ _PTS = re.compile(r"pts_time:([0-9.]+)")
 _SCORE = re.compile(r"scene_score=([0-9.]+)")
 
 
-def scene_cuts(path: str, threshold: float = 0.25) -> list[float]:
-    """Timestamps of hard cuts, using ffmpeg's scene score filter."""
-    text = run([
-        FFMPEG, "-hide_banner", "-nostats", "-v", "error", "-i", str(path),
-        "-vf", f"select='gt(scene,{threshold})',metadata=print:file=-",
-        "-an", "-f", "null", os.devnull,
-    ]).decode(errors="replace")
+def parse_scene(text: str) -> list[float]:
+    """Cut timestamps from ffmpeg's ``metadata=print`` output."""
     cuts, current = [], None
     for line in text.splitlines():
         hit = _PTS.search(line)
@@ -26,6 +21,16 @@ def scene_cuts(path: str, threshold: float = 0.25) -> list[float]:
         if _SCORE.search(line) and current is not None:
             cuts.append(current)
     return sorted(set(cuts))
+
+
+def scene_cuts(path: str, threshold: float = 0.25) -> list[float]:
+    """Timestamps of hard cuts, using ffmpeg's scene score filter."""
+    text = run([
+        FFMPEG, "-hide_banner", "-nostats", "-v", "error", "-i", str(path),
+        "-vf", f"select='gt(scene,{threshold})',metadata=print:file=-",
+        "-an", "-f", "null", os.devnull,
+    ]).decode(errors="replace")
+    return parse_scene(text)
 
 
 def _bounds(duration: float, cuts: list[float], min_dur: float, max_dur: float) -> list[list[float]]:
@@ -49,10 +54,13 @@ def _bounds(duration: float, cuts: list[float], min_dur: float, max_dur: float) 
 
 
 def windows(manifest: dict, threshold: float = 0.25,
-            min_dur: float = 4.0, max_dur: float = 8.0) -> list[dict]:
+            min_dur: float = 4.0, max_dur: float = 8.0,
+            cuts: list[float] | None = None) -> list[dict]:
+    """Candidate windows; ``cuts`` may be supplied by a caller that already decoded."""
     if manifest["duration"] <= 0:
         return []
-    cuts = scene_cuts(manifest["path"], threshold)
+    if cuts is None:
+        cuts = scene_cuts(manifest["path"], threshold)
     return [{
         "src": manifest["path"],
         "key": manifest["key"],
