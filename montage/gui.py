@@ -21,6 +21,7 @@ _DIALOG_LOCK = threading.Lock()
 MAX_LIST = 2000
 MAX_DIRS = 4000
 MAX_DEPTH = 6
+CHUNK = 256 * 1024  # a player wants a few kilobytes of a 46 MB montage, never the file
 
 
 def stale_code(since: float = STARTED, folder: Path = PACKAGE) -> list[str]:
@@ -54,6 +55,29 @@ def _size(path: Path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+def _byte_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """The first span of a ``Range`` header as (start, end), or None if unservable.
+
+    Handles ``bytes=a-b``, ``bytes=a-`` and the suffix form ``bytes=-n``; a file of
+    ``size`` bytes ends at ``size - 1``.
+    """
+    unit, _, spec = (header or "").partition("=")
+    if unit.strip().lower() != "bytes" or not spec.strip():
+        return None
+    start_text, _, end_text = spec.split(",")[0].strip().partition("-")
+    try:
+        if not start_text:  # bytes=-500: the last 500 bytes
+            length = int(end_text)
+            return (max(0, size - length), size - 1) if 0 < length else None
+        start = int(start_text)
+        end = int(end_text) if end_text else size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= size or end < start:
+        return None
+    return start, min(end, size - 1)
 
 
 def _walk_videos(root: Path) -> list[Path]:
@@ -981,19 +1005,53 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, payload: dict, status: int = 200) -> None:
         self._body(json.dumps(payload).encode(), "application/json", status)
 
-    def _body(self, data: bytes, ctype: str, status: int = 200) -> None:
+    def _body(self, data: bytes, ctype: str, status: int = 200,
+              extra: dict | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
 
     def _output(self, name: str) -> None:
+        """One montage, streamed in chunks and answered range by range.
+
+        A player opening a 46 MB file reads its header, then seeks; sending the whole file
+        for that costs memory on this side and bandwidth on the other. ``Range`` gives it
+        just the bytes it asks for, and no request ever loads the file into memory.
+        """
         path = (VIDEO_DIR / name).resolve()
         if path.parent != VIDEO_DIR.resolve() or not path.is_file():
             return self._json({"error": "not found"}, 404)
-        self._body(path.read_bytes(), "video/mp4")
+        size = path.stat().st_size
+        asked = self.headers.get("Range")
+        span = _byte_range(asked, size)
+        if asked and span is None:  # a range past the end, or not bytes at all
+            return self._body(b"", "video/mp4", 416, {"Content-Range": f"bytes */{size}"})
+        start, end = span if span else (0, size - 1)
+        self.send_response(206 if span else 200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if span:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        left = end - start + 1
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                while left > 0:
+                    block = fh.read(min(CHUNK, left))
+                    if not block:  # the file shrank under us: stop at what was promised
+                        break
+                    self.wfile.write(block)
+                    left -= len(block)
+        except (BrokenPipeError, ConnectionResetError):  # the player sought elsewhere
+            return
 
 
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:

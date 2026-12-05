@@ -124,6 +124,14 @@ class GuiTest(unittest.TestCase):
             os.utime(module, None)  # edited since this "server" started
             self.assertEqual(gui.stale_code(old, Path(td)), ["agent.py"])
 
+    def test_byte_ranges_are_parsed_for_the_output_route(self):
+        self.assertEqual(gui._byte_range("bytes=0-1023", 5000), (0, 1023))
+        self.assertEqual(gui._byte_range("bytes=1000-", 5000), (1000, 4999))
+        self.assertEqual(gui._byte_range("bytes=-500", 5000), (4500, 4999))
+        self.assertEqual(gui._byte_range("bytes=0-9999", 5000), (0, 4999))
+        for bad in (None, "", "items=0-1", "bytes=5000-", "bytes=abc", "bytes=9-2"):
+            self.assertIsNone(gui._byte_range(bad, 5000), bad)
+
     def test_listing_lists_only_videos_and_recurses(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
