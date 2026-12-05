@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import mp4
 from .probe import VIDEO_EXT
 from .util import FFPROBE, MontageError, load, log, run, save
 
@@ -173,7 +174,16 @@ def excluded(path: Path, include_exports: bool = False, include_lowres: bool = F
 
 
 def _probe_meta(path: Path) -> dict:
-    """Size, rotation, duration and creation_time in one ffprobe call; {} if unreadable."""
+    """Size, rotation, duration and creation_time; {} if unreadable.
+
+    The MP4/MOV header answers without a subprocess; anything else (or anything the
+    header cannot describe) goes to ffprobe.
+    """
+    native = mp4.manifest(path)
+    if native is not None:
+        width, height = displayed_dims(native["width"], native["height"], native["rotation"])
+        return {"width": width, "height": height, "rotation": native["rotation"],
+                "duration": native["duration"], "taken": native["taken"]}
     try:
         raw = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
                    "stream=width,height:stream_side_data=rotation:"
@@ -288,8 +298,8 @@ class Library:
                     row = {"size": stat.st_size, "mtime": stat.st_mtime, **meta}
                     cache[str(path)] = row
                     rows[str(path)] = row
-                    if done % 200 == 0:
-                        log(f"library: {done}/{len(todo)} probed")
+                    if done % 200 == 0 or done == len(todo):
+                        log(f"library: {done}/{len(todo)} probed - {path}")
             self._save_cache(cache)
         return rows
 

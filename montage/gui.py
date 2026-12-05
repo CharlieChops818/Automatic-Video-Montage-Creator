@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urlparse
 
 from . import agent, library, pick
 from .probe import VIDEO_EXT
-from .util import FFMPEG, FFPROBE, have, log, set_log_sink
+from .util import (FFMPEG, FFPROBE, Cancelled, cancel, cancel_clear, have, log,
+                    set_log_sink)
 
 OUT_DIR = Path("montage_out")
 BINARIES = (FFMPEG, FFPROBE)  # honours MONTAGE_FFMPEG / MONTAGE_FFPROBE
@@ -100,8 +101,8 @@ def listing(path: str | None, deep: bool = True, orientation: str = "any") -> di
             "videos": shown, "deep": deep, "orientation": orientation, "counts": counts}
 
 
-def _pick_videos() -> list[str]:
-    """Explorer's file dialog, opened by the process that can see the files."""
+def _dialog(call):
+    """Run one Explorer dialog on a hidden Tk root owned by this thread."""
     if not _DIALOG_LOCK.acquire(blocking=False):
         raise ValueError("a file dialog is already open")
     try:
@@ -119,39 +120,35 @@ def _pick_videos() -> list[str]:
         root.withdraw()
         root.attributes("-topmost", True)
         try:
-            patterns = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXT))
-            chosen = filedialog.askopenfilenames(
-                title="Choose video files", filetypes=[("Video files", patterns)])
+            return call(filedialog)
         finally:
             root.destroy()
-        return [str(p) for p in chosen or [] if Path(str(p)).suffix.lower() in VIDEO_EXT]
     finally:
         _DIALOG_LOCK.release()
 
 
-def _pick_folder() -> str | None:
-    """Explorer's folder dialog, opened by the process that can see the files."""
-    if not _DIALOG_LOCK.acquire(blocking=False):
-        raise ValueError("a file dialog is already open")
-    try:
-        try:
-            import tkinter as tk
-            from tkinter import filedialog
-        except ImportError as exc:
-            raise ValueError("this Python has no tkinter; type the path instead") from exc
-        try:
-            root = tk.Tk()
-        except tk.TclError as exc:
-            raise ValueError("no desktop here; run the server on the machine with the videos") from exc
-        root.withdraw()
-        root.attributes("-topmost", True)
-        try:
-            chosen = filedialog.askdirectory(title="Choose a folder of videos")
-        finally:
-            root.destroy()
-        return str(chosen) if chosen else None
-    finally:
-        _DIALOG_LOCK.release()
+def _pick_videos() -> list[str]:
+    """Explorer's file dialog, opened by the process that can see the files."""
+    patterns = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXT))
+    chosen = _dialog(lambda d: d.askopenfilenames(
+        title="Choose video files", filetypes=[("Video files", patterns)]))
+    return [str(p) for p in chosen or [] if Path(str(p)).suffix.lower() in VIDEO_EXT]
+
+
+def _pick_folders() -> list[str]:
+    """The folder dialog again and again, so one trip can collect several folders."""
+    def run(dialog):
+        chosen: list[str] = []
+        while True:
+            picked = dialog.askdirectory(
+                title="Choose a folder of videos" if not chosen
+                else f"Add another folder ({len(chosen)} chosen) - Cancel when done")
+            if not picked:
+                return chosen
+            folder = str(Path(picked).resolve())
+            if folder not in chosen:
+                chosen.append(folder)
+    return _dialog(run)
 
 
 def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
@@ -177,6 +174,7 @@ def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
         "width": int(_num(payload.get("width"), 1920, 240, 4096)),
         "height": int(_num(payload.get("height"), 1080, 240, 4096)),
         "fit": payload.get("fit") if payload.get("fit") in ("pad", "fill") else "pad",
+        "montages": _int(payload.get("montages"), 1, 1, 6),
     }
     cfg["max_dur"] = max(cfg["max_dur"], cfg["min_dur"])
     return sources, cfg, music
@@ -184,8 +182,10 @@ def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
 
 def _check_roots(value) -> list[str]:
     """One or more folders, given as a list or a semicolon/comma separated string."""
-    roots = value if isinstance(value, (list, tuple)) else str(value or "").replace(";", ",").split(",")
-    roots = [str(Path(r.strip()).expanduser()) for r in roots if str(r).strip()]
+    items = value if isinstance(value, (list, tuple)) else [value]
+    roots = [str(Path(part.strip()).expanduser())
+             for item in items
+             for part in str(item or "").replace(";", ",").split(",") if part.strip()]
     if not roots:
         raise ValueError("give at least one folder to scan")
     for root in roots:
@@ -262,7 +262,8 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
                      "height": _int(payload.get("height"), shape["height"], 240, 4096),
                      "fit": fit}
         cfg = {"target": target or len(picks) * pick.SECONDS_PER_VIDEO,
-               "per_source": per_source, **shape}
+               "per_source": per_source, "montages": _int(payload.get("montages"), 1, 1, 6),
+               **shape}
         suffix = orientation if split else ("day" if mode == "day" else "spread")
         out = OUT_DIR / f"{stem}_{suffix}.mp4"
         jobs.append({"sources": [p["path"] for p in picks], "cfg": cfg, "out": out,
@@ -287,6 +288,7 @@ class Job:
 
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
+        cancel_clear()  # a stop from the last run must not kill this one
         with self.lock:
             self.state, self.lines = "running", []
             self.report = self.error = self.output = None
@@ -294,33 +296,68 @@ class Job:
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def _work(self, jobs: list[dict], music: str | None) -> None:
+        parts: list[dict] = []
+        names: list[str] = []
+        made = asked = 0
         try:
             bed = {"file": music, "offset": 0.0, "volume": 0.45} if music else None
-            parts, names = [], []
             for job in jobs:
                 log(f"--- {job.get('label') or 'montage'}")
                 report = agent.run(job["sources"], cfg=job["cfg"], out=job["out"],
                                    timeline=job["timeline"], music=bed)
-                name = Path(report["output"]).name if report["output"] else None
-                if name:
-                    names.append(name)
-                parts.append({"label": job.get("label"), "clips": report["clips"],
-                              "duration": report["duration"], "target": report["target"],
-                              "output": name})
-            with self.lock:
-                self.report = {
-                    "clips": sum(p["clips"] for p in parts),
-                    "duration": round(sum(p["duration"] for p in parts), 2),
-                    "target": round(sum(p["target"] for p in parts), 2),
-                    "parts": parts,
-                }
-                self.outputs = names
-                self.output = names[0] if names else None
-                self.state = "done"
+                produced = [p.get("output") for p in report.get("parts") or []
+                            if p.get("output")]
+                if not produced and report.get("output"):
+                    produced = [report["output"]]
+                names.extend(Path(str(item)).name for item in produced)
+                made += report.get("montages", 1)
+                asked += report.get("requested", report.get("montages", 1))
+                # one entry per montage, so the page can show every cut on its own
+                for index, sub in enumerate(report.get("parts") or []):
+                    parts.append({"label": job.get("label"),
+                                  "montage": sub.get("montage", index + 1),
+                                  "of": report.get("requested", 1),
+                                  "clips": sub["clips"], "duration": sub["duration"],
+                                  "target": sub["target"],
+                                  "output": (Path(str(produced[index])).name
+                                             if len(produced) > index else None)})
+            self._publish(parts, names, made, asked, "done")
+        except Cancelled:  # the page's stop button: keep what finished, no error
+            log("stopped")
+            self._publish(parts, names, made, asked, "stopped")
         except Exception as exc:  # surface any failure to the page
             with self.lock:
                 self.error = str(exc)
                 self.state = "error"
+
+    def _publish(self, parts: list[dict], names: list[str], made: int, asked: int,
+                 state: str) -> None:
+        """Hand the page the montages finished so far, however the run ended."""
+        with self.lock:
+            self.report = {
+                "clips": sum(p["clips"] for p in parts),
+                "duration": round(sum(p["duration"] for p in parts), 2),
+                "target": round(sum(p["target"] for p in parts), 2),
+                "montages": made,
+                "requested": asked,
+                "parts": parts,
+            }
+            self.outputs = names
+            self.output = names[0] if names else None
+            self.state = state
+
+    def busy(self) -> bool:
+        with self.lock:
+            return self.state in ("running", "stopping")
+
+    def stop(self) -> bool:
+        """Kill the running probes and encoders; a build unwinds as stopped."""
+        cancel()  # also stops a library scan, which no build owns
+        with self.lock:
+            if self.state != "running":
+                return False
+            self.state = "stopping"
+        return True
 
     def append(self, line: str) -> None:
         with self.lock:
@@ -360,6 +397,8 @@ PAGE = """<!doctype html>
   pre { background:#8881; padding:10px; border-radius:8px; max-height:200px; overflow:auto;
     font-size:12px; margin:8px 0 0; white-space:pre-wrap; }
   video { width:100%; max-height:420px; background:#000; border-radius:8px; margin-top:10px; }
+  .montage { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+  .mtitle { font-weight:600; }
   #sel { max-height:190px; overflow-y:auto; }
   #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:1px 0; }
 </style></head><body>
@@ -418,6 +457,7 @@ PAGE = """<!doctype html>
     <label><input id="persource" type="number" value="2" min="1" max="10" style="width:56px"> per file</label>
     <label><input id="mindur" type="number" value="2" min="0.5" step="0.5" style="width:66px"> clip min</label>
     <label><input id="maxdur" type="number" value="8" min="1" step="0.5" style="width:66px"> clip max</label>
+    <label><input id="montages" type="number" value="2" min="1" max="6" style="width:48px"> montages</label>
     <select id="orient">
       <option value="1920x1080:pad">landscape 16:9</option>
       <option value="1080x1920:fill">vertical 9:16</option>
@@ -429,6 +469,7 @@ PAGE = """<!doctype html>
   </div>
   <div class="row" style="margin-top:12px">
     <button id="run" class="primary" onclick="start()">Build montage</button>
+    <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
     <span id="state" class="muted">ready</span>
   </div>
   <pre id="log"></pre>
@@ -436,9 +477,7 @@ PAGE = """<!doctype html>
 
 <div class="panel" id="result" style="display:none">
   <strong id="rsummary"></strong>
-  <video id="player" controls></video>
-  <div class="row" style="margin-top:8px"><a id="dl" download>download mp4</a></div>
-  <div id="more" class="row" style="margin-top:8px"></div>
+  <div id="players"></div>
 </div>
 
 <script>
@@ -458,6 +497,7 @@ async function scan(target) {
   if (!res.ok) { $("scaninfo").textContent = data.error || "scan failed"; return; }
   cur = data;
   $("path").value = data.path;
+  saveInputs();
   $("scaninfo").textContent = data.videos.length + " video file(s)";
   $("orientationinfo").textContent = data.counts ? data.counts.vertical + " vertical | " + data.counts.horizontal + " horizontal | " + data.counts.unknown + " unknown" : "";
   const dirsEl = $("dirs");
@@ -549,6 +589,7 @@ async function start() {
     target: Number($("target").value), per_source: Number($("persource").value),
     min_dur: Number($("mindur").value), max_dur: Number($("maxdur").value),
     width, height, fit, music: $("music").value.trim(),
+    montages: Number($("montages").value),
   };
   $("run").disabled = true;
   setState("starting\\u2026");
@@ -559,34 +600,66 @@ async function start() {
   poll();
 }
 
+async function stopBuild() {
+  $("stop").disabled = true;
+  setState("stopping...");
+  try { await fetch("/api/stop", { method: "POST" }); }
+  catch (err) { setState("error: " + err.message); }
+}
+
 let timer = null;
 async function poll() {
   clearTimeout(timer);
   const data = await (await fetch("/api/status")).json();
   $("log").textContent = data.lines.join("\\n");
   $("log").scrollTop = $("log").scrollHeight;
-  if (data.state === "running") {
+  const running = data.state === "running";
+  const busy = running || data.state === "stopping";
+  $("stop").disabled = !running;
+  if (busy) {
     $("run").disabled = true;
-    setState("working\\u2026");
+    setState(data.state === "stopping" ? "stopping\\u2026" : "working\\u2026");
     timer = setTimeout(poll, 800);
     return;
   }
   $("run").disabled = $("run").dataset.blocked === "1";
-  if (data.state === "error") { setState("error: " + data.error); return; }
-  if (data.state === "done" && data.output) {
-    const r = data.report;
-    setState("done");
+  if (data.state === "error") { $("result").style.display = "none"; setState("error: " + data.error); return; }
+  if (data.state === "stopped" && !data.output) {
+    $("result").style.display = "none";
+    setState("stopped");
+    return;
+  }
+  if ((data.state === "done" || data.state === "stopped") && data.output) {
+    const r = data.report || {};
+    const parts = r.parts || [];
+    const made = r.montages || 1, asked = r.requested || made;
+    setState(data.state === "done" ? "done" : "stopped");
     $("result").style.display = "";
-    $("player").src = data.output;
-    $("dl").href = data.output;
-    $("rsummary").textContent = r.clips + " clips \\u00b7 " + r.duration + "s (target " + r.target + "s)";
-    const more = $("more");
-    more.textContent = "";
-    (data.outputs || []).slice(1).forEach((url) => {
+    $("rsummary").textContent = (asked > made ? made + " of " + asked + " montages (footage used up)"
+      : made + " montage" + (made > 1 ? "s" : "")) +
+      " \\u00b7 " + (r.clips || 0) + " clips \\u00b7 " + (r.duration || 0) + "s of video";
+    const box = $("players");
+    box.textContent = "";
+    (data.outputs || []).forEach((url, i) => {
+      const part = parts[i] || {};
+      const name = decodeURIComponent(url.split("/").pop().split("?")[0]);
+      const card = document.createElement("div");
+      card.className = "montage";
+      const head = document.createElement("div");
+      head.className = "mtitle";
+      head.textContent = "montage " + (part.montage || i + 1) +
+        (part.of > 1 ? " of " + part.of : "") + " \\u00b7 " + name;
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = [(part.clips ? part.clips + " clip" + (part.clips > 1 ? "s" : "") : ""),
+        (part.duration ? part.duration.toFixed(1) + "s" : ""), (part.label || "")]
+        .filter(Boolean).join(" \\u00b7 ");
+      const v = document.createElement("video");
+      v.controls = true; v.preload = "metadata"; v.src = url;
       const a = document.createElement("a");
-      a.href = url; a.download = "";
-      a.textContent = decodeURIComponent(url.split("/").pop().split("?")[0]);
-      more.append(a);
+      a.href = url; a.download = ""; a.textContent = "download " + name;
+      card.append(head, meta, v, a);
+      box.append(card);
     });
   } else { setState("ready"); }
 }
@@ -600,50 +673,86 @@ async function checkEnv() {
   }
 }
 
-function setOrient(value) {
+function applyOrient(value) {
   orient = value;
   $("oany").classList.toggle("on", value === "any");
   $("ov").classList.toggle("on", value === "vertical");
   $("oh").classList.toggle("on", value === "horizontal");
+}
+
+function setOrient(value) {
+  applyOrient(value);
   if (value === "vertical") $("orient").value = "1080x1920:fill";
   if (value === "horizontal") $("orient").value = "1920x1080:pad";
+  saveInputs();
   scan();
 }
 
-async function pickDialog() {
+// The settings survive a refresh: every field is written back to localStorage.
+const SAVED = "montage.inputs";
+const FIELDS = ["path", "libroot", "deep", "maxclips", "videos", "split",
+                "target", "persource", "mindur", "maxdur", "montages", "orient", "music"];
+
+function saveInputs() {
+  const out = { orientation: orient };  // not "orient": that id is the size preset
+  FIELDS.forEach((id) => {
+    const el = $(id);
+    if (el) out[id] = el.type === "checkbox" ? el.checked : el.value;
+  });
+  try { localStorage.setItem(SAVED, JSON.stringify(out)); } catch (err) { /* no storage */ }
+}
+
+function loadInputs() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(SAVED) || "null"); } catch (err) { saved = null; }
+  if (!saved) return;
+  FIELDS.forEach((id) => {
+    const el = $(id);
+    if (!el || !(id in saved)) return;
+    if (el.type === "checkbox") el.checked = !!saved[id]; else el.value = saved[id];
+  });
+  if (saved.orientation) applyOrient(saved.orientation);
+}
+
+async function pickFolders() {
   setState("opening folder dialog...");
   try {
     const res = await fetch("/api/browse-folder");
     const data = await res.json();
-    if (!res.ok) { setState("error: " + data.error); return null; }
+    if (!res.ok) { setState("error: " + data.error); return []; }
     setState("ready");
-    return data.path || null;
-  } catch (err) { setState("error: " + err.message); return null; }
+    return data.paths || [];
+  } catch (err) { setState("error: " + err.message); return []; }
 }
 
 async function chooseFolder() {
-  const chosen = await pickDialog();
-  if (!chosen) return;
-  $("path").value = chosen;
-  $("libroot").value = chosen;
-  await scan(chosen);
+  const chosen = await pickFolders();
+  if (!chosen.length) return;
+  $("path").value = chosen[0];
+  $("libroot").value = chosen.join("; ");
+  await scan(chosen[0]);
+  saveInputs();
 }
 
-async function selectFolder(path) {
-  const chosen = path || await pickDialog();
-  if (!chosen) return;
-  $("path").value = chosen;
-  $("libroot").value = chosen;
-  const res = await fetch("/api/list?path=" + encodeURIComponent(chosen) +
-    "&deep=1&orientation=" + encodeURIComponent(orient));
-  const data = await res.json();
-  if (!res.ok) { $("scaninfo").textContent = data.error || "scan failed"; return; }
-  cur = data;
-  $("path").value = data.path;
-  renderVideos();
-  cur.videos.forEach((v) => { if (!v.excluded) sel.set(v.path, v.rel); });
+// Every folder picked in the dialog is listed and its videos are all ticked at once.
+async function selectFolder() {
+  const chosen = await pickFolders();
+  if (!chosen.length) return;
+  $("path").value = chosen[0];
+  $("libroot").value = chosen.join("; ");
+  let added = 0;
+  for (const folder of chosen) {
+    const res = await fetch("/api/list?path=" + encodeURIComponent(folder) +
+      "&deep=1&orientation=" + encodeURIComponent(orient));
+    const data = await res.json();
+    if (!res.ok) { $("scaninfo").textContent = data.error || "scan failed"; continue; }
+    if (folder === chosen[0]) { cur = data; renderVideos(); }
+    data.videos.forEach((v) => { if (!v.excluded) { sel.set(v.path, v.rel); added++; } });
+  }
   renderSel();
-  $("scaninfo").textContent = data.videos.length + " video file(s), " + sel.size + " selected";
+  $("scaninfo").textContent = added + " video file(s) from " + chosen.length +
+    " folder(s), " + sel.size + " selected";
+  saveInputs();
 }
 
 async function scanLibrary(month) {
@@ -652,7 +761,9 @@ async function scanLibrary(month) {
   $("planinfo").textContent = "scanning" + (month ? " " + month : "") + "... the first scan probes every file";
   const url = "/api/library?path=" + encodeURIComponent(root) +
     "&orientation=" + encodeURIComponent(orient) + (month ? "&month=" + encodeURIComponent(month) : "");
+  $("stop").disabled = false;
   const res = await fetch(url);
+  $("stop").disabled = true;
   const data = await res.json();
   if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
   lib = data;
@@ -723,6 +834,7 @@ async function buildDate(mode, day) {
     width, height, fit, per_source: Number($("persource").value),
     target: Number($("target").value) || null,
     music: $("music").value.trim(),
+    montages: Number($("montages").value),
   };
   $("run").disabled = true;
   setState("starting...");
@@ -737,9 +849,12 @@ async function buildDate(mode, day) {
   poll();
 }
 
+document.addEventListener("input", saveInputs);
+document.addEventListener("change", saveInputs);
+loadInputs();
 renderSel();
 checkEnv();
-scan("");
+scan($("path").value || "");
 poll();
 </script>
 </body></html>
@@ -757,13 +872,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/":
                 return self._body(PAGE.encode(), "text/html; charset=utf-8")
+            if url.path in ("/api/list", "/api/library") and not JOB.busy():
+                cancel_clear()  # a scan after a stop starts cleanly
             if url.path == "/api/list":
                 query = parse_qs(url.query)
                 deep = query.get("deep", ["1"])[0] != "0"
                 return self._json(listing(query.get("path", [""])[0], deep,
                                           query.get("orientation", ["any"])[0]))
             if url.path == "/api/browse-folder":
-                return self._json({"path": _pick_folder()})
+                return self._json({"paths": _pick_folders()})
             if url.path == "/api/library":
                 query = parse_qs(url.query)
                 return self._json(library_view(query.get("path", [""])[0],
@@ -775,12 +892,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"paths": _pick_videos()})
             if url.path.startswith("/output/"):
                 return self._output(url.path.split("/", 2)[-1])
+        except Cancelled:  # the page's stop button reached a probe
+            return self._json({"error": "stopped"}, 400)
         except (ValueError, OSError) as exc:  # unreadable folders are a message, not a crash
             return self._json({"error": str(exc)}, 400)
         self._json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/run":
+        path = urlparse(self.path).path
+        if path == "/api/stop":
+            return self._json({"stopping": JOB.stop()})
+        if path != "/api/run":
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -793,7 +915,7 @@ class Handler(BaseHTTPRequestHandler):
                          "timeline": OUT_DIR / "edl.json", "label": "selection"}]
         except (ValueError, OSError) as exc:
             return self._json({"error": str(exc)}, 400)
-        if JOB.snapshot()["state"] == "running":
+        if JOB.busy():
             return self._json({"error": "a build is already running"}, 409)
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         JOB.start(jobs, music)

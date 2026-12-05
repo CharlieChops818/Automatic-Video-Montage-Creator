@@ -38,6 +38,24 @@ def select(wins: list[dict], target: float = 45.0, min_dur: float = 2.0,
     return chosen
 
 
+def exclude_used(wins: list[dict], clips: list[dict]) -> list[dict]:
+    """Drop windows already covered by a chosen clip.
+
+    What survives is the next scoring level: a second montage from these windows never
+    repeats footage the first one used.
+    """
+    used: dict[str, list[tuple[float, float]]] = {}
+    for clip in clips:
+        used.setdefault(clip["src"], []).append((clip["in"], clip["out"]))
+    keep = []
+    for win in wins:
+        spans = used.get(win["src"], ())
+        if any(win["start"] < out and start < win["end"] for start, out in spans):
+            continue
+        keep.append(win)
+    return keep
+
+
 def order_arc(clips: list[dict]) -> list[dict]:
     """Low -> high energy with the peak at roughly 65%: build, peak, callback."""
     if len(clips) < 3:

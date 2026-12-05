@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .util import FFPROBE, file_key, log, run
+from . import mp4
+from .util import FFPROBE, file_key, key, load, log, run, save
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".mpg", ".mpeg"}
 
@@ -18,48 +19,65 @@ def list_media(target: str | Path, exts=VIDEO_EXT) -> list[Path]:
     return sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in exts)
 
 
-def probe(path: str | Path) -> dict:
+def _stamp(path: Path):
+    """What makes a cached manifest stale: a different size or modification time."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, round(stat.st_mtime, 3)
+
+
+def _cached(cache, path: Path) -> dict | None:
+    return None if not cache else load(Path(cache) / "probes", key(str(path.resolve())))
+
+
+def _remember(cache, path: Path, stamp, manifest: dict) -> None:
+    if not cache or not stamp:
+        return
+    try:
+        save(Path(cache) / "probes", key(str(path.resolve())),
+             {"size": stamp[0], "mtime": stamp[1], "manifest": manifest})
+    except OSError as exc:  # a read-only project folder must not kill a build
+        log(f"probe cache: could not write ({exc})")
+
+
+def probe(path: str | Path, cache: str | Path | None = "cache") -> dict:
+    """The manifest for one file, kept on disk so later montages skip ffprobe."""
     path = Path(path)
+    stamp = _stamp(path)
+    saved = _cached(cache, path)
+    if saved and (saved.get("size"), saved.get("mtime")) == stamp:
+        manifest = dict(saved["manifest"], path=str(path))
+        log(f"probe {path.name}: {manifest['duration']:.1f}s "
+            f"audio={manifest['has_audio']} [cached]")
+        return manifest
+    manifest = _manifest(path, stamp)
+    log(f"probe {path.name}: {manifest['duration']:.1f}s audio={manifest['has_audio']}")
+    _remember(cache, path, stamp, manifest)
+    return manifest
+
+
+def _manifest(path: Path, stamp) -> dict:
+    """The header read in process when it can answer, ffprobe when it cannot.
+
+    Only what the pipeline reads: the edit and the cache need a duration, the audio
+    presence and a content key, nothing else.
+    """
+    size = stamp[0] if stamp else path.stat().st_size
+    native = mp4.manifest(path)
+    if native is not None:
+        return {"path": str(path), "key": file_key(path),
+                "duration": native["duration"], "has_audio": native["has_audio"],
+                "size": size}
     raw = run([FFPROBE, "-v", "error", "-print_format", "json",
                "-show_format", "-show_streams", str(path)])
     data = json.loads(raw or b"{}")
     video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
-    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     if video is None:
         raise ValueError(f"{path}: no video stream")
-
-    num, _, den = (video.get("avg_frame_rate") or "0/1").partition("/")
-    try:
-        fps = float(num) / float(den or 1)
-    except (ValueError, ZeroDivisionError):
-        fps = 0.0
-
-    rotation = 0
-    for side in video.get("side_data_list") or []:
-        if "rotation" in side:
-            try:
-                rotation = int(float(side["rotation"]))
-            except (TypeError, ValueError):
-                rotation = 0
-
-    width, height = int(video.get("width") or 0), int(video.get("height") or 0)
-    if abs(rotation) % 180 == 90:  # displayed orientation
-        width, height = height, width
-
     duration = float(data.get("format", {}).get("duration") or video.get("duration") or 0)
-    manifest = {
-        "path": str(path),
-        "key": file_key(path),
-        "duration": round(duration, 3),
-        "fps": round(fps, 3),
-        "width": width,
-        "height": height,
-        "rotation": rotation,
-        "has_audio": audio is not None,
-        "sample_rate": int(audio.get("sample_rate") or 0) if audio else 0,
-        "channels": int(audio.get("channels") or 0) if audio else 0,
-        "size": path.stat().st_size,
-    }
-    log(f"probe {path.name}: {manifest['duration']:.1f}s {width}x{height} "
-        f"audio={manifest['has_audio']}")
-    return manifest
+    return {"path": str(path), "key": file_key(path),
+            "duration": round(duration, 3),
+            "has_audio": any(s.get("codec_type") == "audio" for s in data.get("streams") or []),
+            "size": size}

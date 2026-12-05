@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -20,7 +22,8 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
-from montage import agent, edl as edlmod, gui, library, pick, score, segment, selection  # noqa: E402
+from montage import (agent, edl as edlmod, gui, library, mp4, pick, probe, score,  # noqa: E402
+                     segment, selection, util)
 from montage import signals  # noqa: E402
 from montage.util import have  # noqa: E402
 
@@ -80,6 +83,12 @@ class SelectionTest(unittest.TestCase):
             for other in by_src.setdefault(clip["src"], []):
                 self.assertFalse(clip["in"] < other["out"] and other["in"] < clip["out"])
             by_src[clip["src"]].append(clip)
+
+    def test_exclude_used_drops_windows_already_cut(self):
+        windows = _windows(4, ("a.mp4",))
+        left = selection.exclude_used(windows, [{"src": "a.mp4", "in": 0.0, "out": 6.0}])
+        self.assertEqual([w["start"] for w in left], [10.0, 20.0, 30.0])
+        self.assertEqual(len(selection.exclude_used(windows, [])), 4)
 
     def test_arc_keeps_peak_off_the_end(self):
         out = selection.order_arc([{"score": s} for s in (0.1, 0.9, 0.4, 0.5, 0.3)])
@@ -160,6 +169,15 @@ class GuiTest(unittest.TestCase):
         self.assertTrue(gui._DIALOG_LOCK.acquire(blocking=False))  # lock released
         gui._DIALOG_LOCK.release()
 
+    def test_job_config_clamps_the_montage_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "a.mp4"
+            video.write_bytes(b"x")
+            _, cfg, _ = gui.job_config({"sources": [str(video)], "montages": 99})
+            self.assertEqual(cfg["montages"], 6)
+            _, cfg, _ = gui.job_config({"sources": [str(video)]})
+            self.assertEqual(cfg["montages"], 1)
+
     def test_job_config_rejects_empty_or_missing_sources(self):
         with self.assertRaises(ValueError):
             gui.job_config({"sources": []})
@@ -223,6 +241,45 @@ class PipelineTest(unittest.TestCase):
             serial = agent.analyze([str(source)], cache=Path(td) / "c1", workers=1)
             threaded = agent.analyze([str(source)], cache=Path(td) / "c2", workers=4)
             self.assertEqual(serial, threaded)
+
+    def test_extra_montages_use_the_next_scoring_level(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "src"
+            source.mkdir()
+            for i, burst in enumerate((2.0, 4.0, 6.0)):
+                self._synth(source / f"v{i}.mp4", burst)
+            report = agent.run(
+                [str(source)],
+                cfg={"target": 4.0, "min_dur": 1.5, "max_dur": 3.0,
+                     "per_source": 2, "montages": 2},
+                out=Path(td) / "m.mp4", timeline=Path(td) / "e.json",
+                cache=Path(td) / "c", do_render=False)
+            self.assertEqual(report["montages"], 2)
+            self.assertEqual(report["requested"], 2)
+            self.assertEqual([p["montage"] for p in report["parts"]], [1, 2])
+            first = edlmod.load(Path(td) / "e_1.json")
+            second = edlmod.load(Path(td) / "e_2.json")
+            self.assertTrue(first["clips"] and second["clips"])
+            used = {(c["src"], c["in"], c["out"]) for c in first["clips"]}
+            again = {(c["src"], c["in"], c["out"]) for c in second["clips"]}
+            self.assertFalse(used & again)  # the second cut repeats no footage
+            self.assertEqual(first["meta"]["montage"], 1)
+            self.assertEqual(second["meta"]["montage"], 2)
+
+    def test_asking_for_more_montages_than_the_footage_supports(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "src"
+            source.mkdir()
+            self._synth(source / "v.mp4", 2.0)
+            report = agent.run(
+                [str(source)],
+                cfg={"target": 4.0, "min_dur": 1.5, "max_dur": 3.0,
+                     "per_source": 2, "montages": 6},
+                out=Path(td) / "m.mp4", timeline=Path(td) / "e.json",
+                cache=Path(td) / "c", do_render=False)
+            self.assertEqual(report["requested"], 6)
+            self.assertEqual(report["montages"], len(report["parts"]))
+            self.assertLess(report["montages"], 6)  # one short clip cannot fill six cuts
 
     def test_signals_are_cached_between_runs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -450,22 +507,30 @@ class PickTest(unittest.TestCase):
 
 
 class GuiDatesTest(unittest.TestCase):
-    def test_pick_folder_returns_the_chosen_directory(self):
+    def test_pick_folders_returns_each_chosen_directory(self):
         root = mock.MagicMock()
-        dialog = types.SimpleNamespace(askdirectory=lambda **kw: r"C:\videos")
+        answers = iter([r"C:\videos", r"C:\more", ""])
+        dialog = types.SimpleNamespace(askdirectory=lambda **kw: next(answers))
         fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
         with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
-            self.assertEqual(gui._pick_folder(), r"C:\videos")
+            folders = gui._pick_folders()
+        self.assertEqual(folders, [str(Path(r"C:\videos").resolve()),
+                                   str(Path(r"C:\more").resolve())])
         root.destroy.assert_called()                               # window closed
         self.assertTrue(gui._DIALOG_LOCK.acquire(blocking=False))  # lock released
         gui._DIALOG_LOCK.release()
 
-    def test_pick_folder_reports_a_cancelled_dialog(self):
+    def test_pick_folders_reports_a_cancelled_dialog(self):
         root = mock.MagicMock()
         dialog = types.SimpleNamespace(askdirectory=lambda **kw: "")
         fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
         with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
-            self.assertIsNone(gui._pick_folder())
+            self.assertEqual(gui._pick_folders(), [])
+
+    def test_roots_accept_several_folders_in_one_field(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self.assertEqual(gui._check_roots([f"{a}; {b}"]), [a, b])
+            self.assertEqual(gui._check_roots([a, b]), [a, b])
 
     def test_listing_hydrates_orientation_without_probing_when_any(self):
         with tempfile.TemporaryDirectory() as td:
@@ -525,6 +590,15 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(jobs[0]["cfg"]["height"], 1920)
         self.assertEqual(jobs[1]["cfg"]["width"], 1920)
 
+    def test_date_config_passes_the_montage_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            entries = [_clip(f"/v/{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00") for i in range(6)]
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, _ = gui.date_config({"mode": "day", "roots": [td],
+                                            "date": "2026-11-08", "max_clips": 4,
+                                            "montages": 3})
+        self.assertEqual(jobs[0]["cfg"]["montages"], 3)
+
     def test_date_config_rejects_a_bad_month_and_missing_folders(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(ValueError):
@@ -545,6 +619,118 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(view["months"][0]["days"], 1)
         self.assertEqual(view["days"][0]["total"], 6)
         self.assertEqual(view["date_sources"]["filename"], 6)
+
+
+class CancelTest(unittest.TestCase):
+    """The GUI's stop button rides on util.cancel() killing the probes."""
+
+    def test_cancel_stops_a_running_command(self):
+        util.cancel_clear()
+        threading.Timer(0.3, util.cancel).start()
+        started = time.time()
+        try:
+            with self.assertRaises(util.Cancelled):
+                util.run([sys.executable, "-c", "import time; time.sleep(30)"])
+        finally:
+            util.cancel_clear()
+        self.assertLess(time.time() - started, 10)
+
+    def test_a_stop_blocks_the_next_command_until_cleared(self):
+        util.cancel()
+        try:
+            with self.assertRaises(util.Cancelled):
+                util.run([sys.executable, "-c", "print('never runs')"])
+        finally:
+            util.cancel_clear()
+
+    def test_a_stop_kills_a_library_scan(self):
+        """Stop also works while the page is probing a folder for dates."""
+        slow = lambda path: util.run([sys.executable, "-c", "import time; time.sleep(5)"])
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "clip.mp4").write_bytes(b"")
+            started = time.time()
+            try:
+                with mock.patch.object(library, "_probe_meta", slow):
+                    threading.Timer(0.4, util.cancel).start()
+                    with self.assertRaises(util.Cancelled):
+                        gui.library_view(td)
+            finally:
+                util.cancel_clear()
+        self.assertLess(time.time() - started, 4)
+
+    def test_gui_job_stop_marks_the_build_stopping(self):
+        job = gui.Job()
+        self.assertFalse(job.stop())  # idle: nothing to stop
+        job.state = "running"
+        try:
+            self.assertTrue(job.stop())
+            self.assertTrue(job.busy())
+            self.assertEqual(job.snapshot()["state"], "stopping")
+        finally:
+            util.cancel_clear()
+
+
+class NativeProbeTest(unittest.TestCase):
+    """The in-process header read has to say exactly what ffprobe says."""
+
+    def _sample(self, folder: Path) -> Path:
+        out = folder / "sample.mp4"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", str(out),
+        ], check=True, capture_output=True)
+        return out
+
+    def test_the_header_read_matches_ffprobe(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = self._sample(folder)
+            native = probe.probe(src, folder / "c-native")
+            native_meta = library._probe_meta(src)
+            with mock.patch.object(mp4, "OFF", True):  # force the ffprobe path
+                theirs = probe.probe(src, folder / "c-ffprobe")
+                their_meta = library._probe_meta(src)
+        self.assertEqual(native["key"], theirs["key"])
+        self.assertEqual(native["has_audio"], theirs["has_audio"])
+        self.assertAlmostEqual(native["duration"], theirs["duration"], delta=0.05)
+        for field in ("width", "height", "rotation"):
+            self.assertEqual(native_meta[field], their_meta[field], field)
+        self.assertAlmostEqual(native_meta["duration"], their_meta["duration"], delta=0.05)
+
+    def test_something_that_is_not_an_mp4_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            junk = Path(td) / "broken.mp4"
+            junk.write_bytes(b"this is not a container" * 4)
+            self.assertIsNone(mp4.manifest(junk))
+
+
+class ProbeCacheTest(unittest.TestCase):
+    """A montage reuses the manifest of a file it has already probed."""
+
+    PAYLOAD = json.dumps({
+        "streams": [{"codec_type": "video", "width": 1080, "height": 1920,
+                     "avg_frame_rate": "30/1"},
+                    {"codec_type": "audio", "sample_rate": "48000", "channels": 2}],
+        "format": {"duration": "12.5"}}).encode()
+
+    def test_a_second_probe_comes_from_the_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "clip.mp4"
+            src.write_bytes(b"x" * 64)
+            cache = Path(td) / "cache"
+            with mock.patch.object(probe, "run", return_value=self.PAYLOAD) as runner:
+                first = probe.probe(src, cache)
+                second = probe.probe(src, cache)
+                src.write_bytes(b"x" * 128)  # a changed file is probed again
+                probe.probe(src, cache)
+            self.assertTrue((cache / "probes").is_dir())
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(first, second)
+        self.assertEqual(second["duration"], 12.5)
+        self.assertTrue(second["has_audio"])
 
 
 if __name__ == "__main__":

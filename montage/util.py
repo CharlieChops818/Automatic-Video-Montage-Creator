@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 FFMPEG = os.environ.get("MONTAGE_FFMPEG", "ffmpeg")
@@ -15,6 +16,32 @@ FFPROBE = os.environ.get("MONTAGE_FFPROBE", "ffprobe")
 
 class MontageError(RuntimeError):
     pass
+
+
+class Cancelled(Exception):
+    """The user stopped this run: unwind quietly instead of reporting a failure."""
+
+
+_CANCEL = threading.Event()
+
+
+def cancel() -> None:
+    """Stop the current run: running commands kill their child on their next poll."""
+    _CANCEL.set()
+
+
+def cancel_clear() -> None:
+    """Let the next run start; every build and scan clears an old stop first."""
+    _CANCEL.clear()
+
+
+def cancelled() -> bool:
+    return _CANCEL.is_set()
+
+
+def check_cancel() -> None:
+    if _CANCEL.is_set():
+        raise Cancelled("stopped")
 
 
 _SINK = None
@@ -38,15 +65,29 @@ def have(binary: str) -> bool:
 
 
 def run(cmd: list[str]) -> bytes:
-    """Run a command, return stdout, raise MontageError with ffmpeg's last words."""
+    """Run a command, return stdout, raise MontageError with ffmpeg's last words.
+
+    The child is polled while it works, so :func:`cancel` kills a long decode instead of
+    waiting for the file to finish; the call then ends with :class:`Cancelled`.
+    """
+    check_cancel()
     try:
-        proc = subprocess.run([str(c) for c in cmd], capture_output=True)
+        proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
     except FileNotFoundError as exc:
         raise MontageError(f"missing binary: {cmd[0]}") from exc
+    while True:
+        try:  # communicate() resumes: output read so far is kept
+            out, err = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if cancelled():
+                proc.kill()  # the next pass reaps it, then check_cancel() unwinds
+    check_cancel()  # a stop that landed while the command ran beats its output
     if proc.returncode != 0:
-        tail = proc.stderr.decode(errors="replace").strip().splitlines()[-4:]
+        tail = (err or b"").decode(errors="replace").strip().splitlines()[-4:]
         raise MontageError(f"{Path(str(cmd[0])).name} failed: {' | '.join(tail)}")
-    return proc.stdout
+    return out
 
 
 def file_key(path: Path, sample: int = 4 << 20) -> str:

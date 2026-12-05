@@ -11,7 +11,8 @@ from .util import MontageError, log
 
 def _run(args) -> int:
     cfg = {"target": args.target, "per_source": args.per_source,
-           "min_dur": args.min_dur, "max_dur": args.max_dur}
+           "min_dur": args.min_dur, "max_dur": args.max_dur,
+           "montages": args.montages}
     music = None
     if args.music:
         music = {"file": str(Path(args.music)), "offset": args.music_offset, "volume": 0.45}
@@ -117,7 +118,8 @@ def _day(args) -> int:
                            orientation=args.orientation, force=args.force)
     _print_plan(picks)
     cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
-           "per_source": args.per_source, **pick.shape_for(args.orientation)}
+           "per_source": args.per_source, "montages": args.montages,
+           **pick.shape_for(args.orientation)}
     out = Path(args.out) if args.out else Path("montage_out") / f"{library.parse_day(args.date)}_day.mp4"
     _build(picks, cfg, args, out)
     return 0
@@ -138,7 +140,8 @@ def _month(args) -> int:
             continue
         _print_plan(picks)
         cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
-               "per_source": args.per_source, **pick.shape_for(orientation)}
+               "per_source": args.per_source, "montages": args.montages,
+               **pick.shape_for(orientation)}
         if args.out and not args.split_orientation:
             out = Path(args.out)
         else:
@@ -180,6 +183,8 @@ def main(argv=None) -> int:
     run.add_argument("--asr", action="store_true", help="Whisper speech signals")
     run.add_argument("--laugh", action="store_true", help="laughter/applause model")
     run.add_argument("--no-render", action="store_true")
+    run.add_argument("--montages", type=int, default=1,
+                     help="also cut the next scoring levels into their own montages")
     run.set_defaults(func=_run)
 
     analyze = sub.add_parser("analyze", help="dump scored windows as JSON")
@@ -214,6 +219,8 @@ def main(argv=None) -> int:
     day.add_argument("--target", type=float, help="seconds (default: 5s per chosen file)")
     day.add_argument("--force", action="store_true",
                      help="build even when the day has fewer than 5 videos")
+    day.add_argument("--montages", type=int, default=1,
+                     help="also cut the next scoring levels into their own montages")
     _library_flags(day)
     _music_flags(day)
     day.set_defaults(func=_day)
@@ -227,6 +234,8 @@ def main(argv=None) -> int:
     month.add_argument("--target", type=float, help="seconds (default: 5s per chosen file)")
     month.add_argument("--split-orientation", action="store_true", dest="split_orientation",
                        help="write one montage for vertical clips and one for horizontal")
+    month.add_argument("--montages", type=int, default=1,
+                       help="also cut the next scoring levels into their own montages")
     _library_flags(month)
     _music_flags(month)
     month.set_defaults(func=_month)

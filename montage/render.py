@@ -22,14 +22,25 @@ def _segment(clip: dict, out: Path, w: int, h: int, fps: int, fit: str,
     cmd = [FFMPEG, "-v", "error", "-y", "-ss", f"{max(0.0, clip['in']):.3f}",
            "-t", f"{dur:.3f}", "-i", clip["src"]]
     if clip.get("source_audio", True) and clip.get("has_audio", True):
+        # Stereo 48k for every part: the concat demuxer copies packets, so one mono clip
+        # would make the rest of the montage decode as noise and cut the audio short.
+        # The short fades kill the click a cut through a waveform leaves behind.
+        # Short fades kill the click a cut through a waveform leaves behind; the pad keeps
+        # a clip whose audio ends early from pulling the rest of the montage out of sync.
+        fade = min(0.015, dur / 4)
         cmd += ["-map", "0:v:0", "-map", "0:a:0",
-                "-af", f"aresample=48000,atrim=0:{dur:.3f},asetpts=N/SR/TB"]
+                "-af", f"aresample=48000,aformat=channel_layouts=stereo,"
+                       f"atrim=0:{dur:.3f},asetpts=N/SR/TB,apad=whole_dur={dur:.3f},"
+                       f"afade=t=in:st=0:d={fade:.3f},"
+                       f"afade=t=out:st={dur - fade:.3f}:d={fade:.3f}"]
     else:  # silent placeholder keeps every part stream-compatible for concat
         cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
                 "-map", "0:v:0", "-map", "1:a:0"]
+    # PCM, not AAC: concatenating copied AAC frames breaks their bit reservoir and the
+    # first frames of every part decode as a burst of noise -- the clicks in the montage.
     cmd += ["-vf", _filter(w, h, fps, fit), "-t", f"{dur:.3f}",
             "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", str(out)]
+            "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", "48000", str(out)]
     run(cmd)
 
 
@@ -70,13 +81,13 @@ def render(edl: dict, out: str | Path, crf: int = 20,
     with tempfile.TemporaryDirectory(dir=str(out.parent)) as tmp:
         parts = []
         for i, clip in enumerate(edl["clips"]):
-            part = Path(tmp) / f"{i:03d}.mp4"
+            part = Path(tmp) / f"{i:03d}.mkv"
             _segment(clip, part, w, h, fps, fit, crf, preset)
             parts.append(part)
             log(f"clip {i + 1}/{len(edl['clips'])} rendered")
         listing = Path(tmp) / "concat.txt"
         listing.write_text("".join(f"file '{p}'\n" for p in parts))
-        joined = Path(tmp) / "joined.mp4"
+        joined = Path(tmp) / "joined.mkv"
         run([FFMPEG, "-v", "error", "-y", "-f", "concat", "-safe", "0",
              "-i", str(listing), "-c", "copy", str(joined)])
         _finish(joined, edl, out, opts)

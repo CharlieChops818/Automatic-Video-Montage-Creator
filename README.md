@@ -74,9 +74,20 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   `VID_YYYYMMDD_*`), then the container's `creation_time` converted from UTC to local time,
   then mtime as a flagged last resort. Folder names are never trusted. The first scan probes
   every file and caches the results in `cache/dates.json`; later scans are instant.
+* **Header first** -- MP4/MOV files are probed by reading their `moov` box in process (~0.7 ms
+  per file instead of the ~16 ms a Windows ffprobe process costs); anything else, or anything
+  the header cannot describe, falls back to ffprobe. `MONTAGE_NATIVE_PROBE=0` forces ffprobe
+  everywhere.
+* **Probe once** -- each file's probe manifest (duration, dimensions, rotation, audio layout)
+  is stored in `cache/probes/`, one small JSON per file, and reused while the file's size and
+  mtime stay the same. A new montage from files you have already built with does no probing;
+  the log marks those lines `[cached]`.
 * Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
   re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the
   last two, `--skip GLOB` drops anything else).
+* **More than one cut** -- `--montages 3` (or the GUI's *montages* box) also renders the next
+  scoring levels: each extra montage is cut from the windows the previous one did not use, so no
+  footage repeats between them. Files become `<name>_1.mp4`, `<name>_2.mp4`, and so on.
 * `--dry-run` prints the plan and writes the timeline without rendering.
 
 In the browser GUI the picker gains *Choose folder...* / *Select entire folder* and an
