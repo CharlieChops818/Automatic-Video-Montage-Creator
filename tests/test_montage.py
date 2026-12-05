@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ import numpy as np  # noqa: E402
 from montage import (agent, edl as edlmod, gui, library, mp4, pick, probe, score,  # noqa: E402
                      segment, selection, util)
 from montage import signals  # noqa: E402
-from montage.util import have  # noqa: E402
+from montage.util import MontageError, have  # noqa: E402
 
 
 def _windows(count=12, srcs=("a.mp4", "b.mp4", "c.mp4")):
@@ -293,7 +294,7 @@ class PipelineTest(unittest.TestCase):
             second = agent.run([str(source)], cfg=cfg, cache=cache, do_render=False,
                                timeline=Path(td) / "e2.json")
             self.assertEqual(first["windows"], second["windows"])
-            self.assertTrue(list(cache.rglob("signals.json")))
+            self.assertTrue(list((cache / "json" / "signals").glob("*.json")))
 
 
 def _clip(path: str, day: str = "2026-11-08", at: str = "09:00:00",
@@ -395,7 +396,8 @@ class LibraryTest(unittest.TestCase):
                 first = lib.entries([str(root)])
                 self.assertEqual(len(calls), 2)
                 second = lib.entries([str(root)])
-                self.assertEqual(len(calls), 2)  # served from cache/dates.json
+                self.assertEqual(len(calls), 2)  # served from the cached JSON
+            self.assertTrue((root / "cache" / "json" / "dates.json").is_file())
             self.assertEqual(len(first), 2)
             self.assertEqual({e["orientation"] for e in first}, {"vertical"})
             self.assertTrue(all(e["date_source"] == "filename" for e in first))
@@ -805,6 +807,127 @@ class NativeProbeTest(unittest.TestCase):
         self.assertAlmostEqual(native["duration"], theirs["duration"], delta=0.001)
 
 
+class SpanTest(unittest.TestCase):
+    """A build's filename says which months and years its footage came from."""
+
+    def test_span_names_a_day_a_month_or_a_month_range(self):
+        self.assertEqual(library.span(["2026-11-08", "2026-11-08"]), "2026-11-08")
+        self.assertEqual(library.span(["2026-11-08", "2026-11-02"]), "2026-11")
+        self.assertEqual(library.span(["2026-11-08", "2025-02-16"]), "2025-02_2026-11")
+        self.assertEqual(library.span([None, ""]), "")
+        self.assertEqual(library.span(["2026-11-0{1", "2026-11-0{2"]), "")  # not a date
+
+    def test_capture_day_reads_the_camera_timestamp_in_the_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "20260119_084325.mp4"
+            path.write_bytes(b"x")
+            self.assertEqual(library.capture_day(path), "2026-01-19")
+            self.assertEqual(library.span_of([path]), "2026-01-19")
+
+    def test_a_build_of_files_from_two_months_is_named_for_both(self):
+        with tempfile.TemporaryDirectory() as td:
+            names = ("20261108120000.mp4", "20250216120000.mp4")
+            paths = []
+            for name in names:
+                paths.append(Path(td) / name)
+                paths[-1].write_bytes(b"x")
+            self.assertEqual(library.span_of(paths), "2025-02_2026-11")
+
+
+class BrokenClipTest(unittest.TestCase):
+    """A clip whose audio or picture cannot be decoded still gets windows, not an abort."""
+
+    def test_an_undecodable_audio_track_scores_on_motion_alone(self):
+        manifest = {"path": "broken.mp4", "has_audio": True, "duration": 4.0}
+        wins = [{"src": "broken.mp4", "start": 0.0, "end": 2.0, "in": 0.0, "out": 2.0,
+                 "dur": 2.0}]
+        gray = np.full((24, 90, 160), 7, np.uint8)
+        with mock.patch.object(signals, "audio",
+                               side_effect=MontageError("Output file does not contain any stream")):
+            out, _ = signals.collect(manifest, wins, gray=gray)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["features"]["peak_db"], -120.0)
+        self.assertEqual(out[0]["features"]["mean_db"], -120.0)
+
+    def test_an_undecodable_picture_reports_no_motion(self):
+        manifest = {"path": "broken.mp4", "has_audio": False, "duration": 4.0}
+        wins = [{"src": "broken.mp4", "start": 0.0, "end": 2.0, "in": 0.0, "out": 2.0,
+                 "dur": 2.0}]
+        with mock.patch.object(signals, "frames", side_effect=MontageError("boom")):
+            out, _ = signals.collect(manifest, wins)
+        self.assertEqual(out[0]["features"]["motion"], 0.0)
+
+
+class LegacyCacheTest(unittest.TestCase):
+    """A cache written before its JSON moved into cache/json/ is still read."""
+
+    PAYLOAD = json.dumps({
+        "streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                     "avg_frame_rate": "30/1"},
+                    {"codec_type": "audio", "sample_rate": "48000", "channels": 2}],
+        "format": {"duration": "9.5"}}).encode()
+
+    def test_a_probe_manifest_in_the_old_folder_is_reused(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "clip.mp4"
+            src.write_bytes(b"x" * 64)
+            cache = Path(td) / "cache"
+            with mock.patch.object(probe, "run", return_value=self.PAYLOAD):
+                first = probe.probe(src, cache)
+            new, old = cache / "json" / "probes", cache / "probes"
+            old.mkdir(parents=True)
+            for saved in list(new.glob("*.json")):  # the old layout: one flat folder
+                shutil.move(str(saved), str(old / saved.name))
+            new.rmdir()
+            with mock.patch.object(probe, "run", side_effect=AssertionError("probed again")):
+                again = probe.probe(src, cache)
+        self.assertEqual(again["duration"], first["duration"])
+        self.assertTrue(again["has_audio"])
+
+    def test_a_signal_scan_in_the_old_folder_is_reused(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "clip.mp4"
+            src.write_bytes(b"x" * 64)
+            cache = Path(td) / "cache"
+            windows = [{"src": str(src), "in": 0.5, "out": 2.5, "dur": 2.0}]
+            patches = (mock.patch.object(probe, "run", return_value=self.PAYLOAD),
+                       mock.patch.object(signals, "scan",
+                                         return_value=([], np.zeros((2, 4, 4), np.uint8))),
+                       mock.patch.object(segment, "windows", return_value=windows),
+                       mock.patch.object(signals, "collect", return_value=(windows, [])))
+            with patches[0], patches[1], patches[2], patches[3]:
+                first = agent.analyze([str(src)], cache=cache, workers=1)
+            scan_file = next((cache / "json" / "signals").glob("*.json"))
+            old = cache / scan_file.stem  # the old layout: cache/<key>/signals.json
+            old.mkdir()
+            shutil.move(str(scan_file), str(old / "signals.json"))
+            with mock.patch.object(probe, "run", return_value=self.PAYLOAD), mock.patch.object(
+                    signals, "scan", side_effect=AssertionError("scanned again")):
+                second = agent.analyze([str(src)], cache=cache, workers=1)
+        self.assertEqual(first[0], second[0])  # same windows, and nothing was scanned
+
+    def test_a_date_cache_in_the_old_place_is_reused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "20261108120000.mp4").write_bytes(b"x")
+            cache = root / "cache"
+            calls = []
+
+            def fake_probe(path):
+                calls.append(path)
+                return {"width": 1920, "height": 1080, "rotation": 0, "duration": 5.0,
+                        "taken": None}
+
+            with mock.patch.object(library, "_probe_meta", fake_probe):
+                first = library.Library(cache=cache, workers=1).entries([str(root)])
+            self.assertTrue((cache / "json" / "dates.json").is_file())
+            shutil.move(str(cache / "json" / "dates.json"), str(cache / "dates.json"))
+            with mock.patch.object(library, "_probe_meta", fake_probe):
+                second = library.Library(cache=cache, workers=1).entries([str(root)])
+        self.assertEqual(len(calls), 1)  # the second scan read the old file
+        self.assertEqual([e["day"] for e in first], [e["day"] for e in second])
+
+
 class ProbeCacheTest(unittest.TestCase):
     """A montage reuses the manifest of a file it has already probed."""
 
@@ -824,7 +947,7 @@ class ProbeCacheTest(unittest.TestCase):
                 second = probe.probe(src, cache)
                 src.write_bytes(b"x" * 128)  # a changed file is probed again
                 probe.probe(src, cache)
-            self.assertTrue((cache / "probes").is_dir())
+            self.assertTrue((cache / "json" / "probes").is_dir())
         self.assertEqual(runner.call_count, 2)
         self.assertEqual(first, second)
         self.assertEqual(second["duration"], 12.5)

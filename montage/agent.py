@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import edl as edlmod
 from . import probe, render as rendermod, score, segment, selection, signals
-from .util import Cancelled, check_cancel, key as hashkey, load, log, save
+from .util import Cancelled, check_cancel, json_dir, key as hashkey, load, log, save
 
 # Decoding is cpu-bound per file, so a few files at a time keeps every core busy without
 # thrashing; results are reassembled in file order, so the plan does not change.
@@ -51,10 +51,13 @@ def _analyze_file(path, cache, use_asr, use_laugh, threshold,
     """One file: probe, decode once for cuts and motion, score -- or reuse its cache."""
     check_cancel()
     manifest = probe.probe(path, cache)
-    cdir = Path(cache) / manifest["key"]
+    cdir = json_dir(cache) / "signals"
     cache_key = hashkey("v2", use_asr, use_laugh, threshold, window_max,
                         manifest["duration"])
-    cached = load(cdir, "signals")
+    # the scans moved into cache/json/signals; a cache from before that is still read
+    # from cache/<key>/signals.json, so an existing scan is never silently redone
+    cached = (load(cdir, manifest["key"])
+              or load(Path(cache) / manifest["key"], "signals"))
     if cached and cached.get("key") == cache_key:
         log(f"cached signals for {path.name}")
         return manifest["path"], cached["windows"], cached.get("words") or {}
@@ -62,8 +65,8 @@ def _analyze_file(path, cache, use_asr, use_laugh, threshold,
     wins = segment.windows(manifest, threshold=threshold, max_dur=window_max, cuts=cuts)
     wins, file_words = signals.collect(manifest, wins, use_asr=use_asr, use_laugh=use_laugh,
                                        gray=gray)
-    save(cdir, "signals", {"key": cache_key, "windows": wins,
-                           "words": {manifest["path"]: file_words}})
+    save(cdir, manifest["key"], {"key": cache_key, "windows": wins,
+                                 "words": {manifest["path"]: file_words}})
     return (manifest["path"], wins,
             {manifest["path"]: file_words} if file_words else {})
 

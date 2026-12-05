@@ -13,6 +13,13 @@ from pathlib import Path
 FFMPEG = os.environ.get("MONTAGE_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("MONTAGE_FFPROBE", "ffprobe")
 
+# Builds are videos; everything a build writes as data (timelines, scored windows) lives in
+# its own subfolder, so the two never mix in the output folder again.
+OUT_DIR = Path("montage_out")
+VIDEO_DIR = OUT_DIR / "video"
+JSON_DIR = OUT_DIR / "json"
+CACHE_JSON = "json"  # and the probe/scan cache keeps its JSON in one subfolder too
+
 
 class MontageError(RuntimeError):
     pass
@@ -104,6 +111,11 @@ def file_key(path: Path, sample: int = 4 << 20) -> str:
 
 def key(*parts) -> str:
     return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def json_dir(cache) -> Path:
+    """The subfolder of a cache root that holds probe, scan and date JSON."""
+    return Path(cache) / CACHE_JSON
 
 
 def load(dirpath: Path, name: str):

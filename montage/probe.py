@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from . import mp4
-from .util import FFPROBE, file_key, key, load, log, run, save
+from .util import FFPROBE, file_key, json_dir, key, load, log, run, save
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".mpg", ".mpeg"}
 CACHE_VERSION = 2  # bumped whenever a manifest field changes meaning
@@ -30,18 +30,26 @@ def _stamp(path: Path):
 
 
 def _cached(cache, path: Path) -> dict | None:
-    """The saved manifest for this file, if it was written by this version."""
+    """The saved manifest for this file, if it was written by this version.
+
+    The JSON moved into ``cache/json/probes``; a cache written before that is still read
+    from ``cache/probes``, so reorganising the folder never costs a full re-probe.
+    """
     if not cache:
         return None
-    saved = load(Path(cache) / "probes", key(str(path.resolve())))
-    return saved if isinstance(saved, dict) and saved.get("version") == CACHE_VERSION else None
+    name = key(str(path.resolve()))
+    for where in (json_dir(cache) / "probes", Path(cache) / "probes"):
+        saved = load(where, name)
+        if isinstance(saved, dict) and saved.get("version") == CACHE_VERSION:
+            return saved
+    return None
 
 
 def _remember(cache, path: Path, stamp, manifest: dict) -> None:
     if not cache or not stamp:
         return
     try:
-        save(Path(cache) / "probes", key(str(path.resolve())),
+        save(json_dir(cache) / "probes", key(str(path.resolve())),
              {"version": CACHE_VERSION, "size": stamp[0], "mtime": stamp[1],
               "manifest": manifest})
     except OSError as exc:  # a read-only project folder must not kill a build

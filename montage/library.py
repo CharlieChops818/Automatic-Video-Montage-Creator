@@ -32,7 +32,7 @@ from pathlib import Path
 
 from . import mp4
 from .probe import VIDEO_EXT
-from .util import FFPROBE, MontageError, load, log, run, save
+from .util import FFPROBE, MontageError, json_dir, load, log, run, save
 
 CACHE_NAME = "dates"
 CACHE_VERSION = 2  # bumped whenever a cached column changes meaning
@@ -123,6 +123,48 @@ def parse_day(text: str) -> str:
         return datetime.strptime((text or "").strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
     except ValueError as exc:
         raise ValueError(f"day must look like 2026-11-08, not {text!r}") from exc
+
+
+def capture_day(path: str | Path) -> str | None:
+    """The day one file was shot: filename, then the MP4 header, then mtime.
+
+    Naming a montage must not cost an ffprobe per file, so this reads only what is free:
+    the camera timestamp in the name, the header's ``creation_time`` (in process), and as a
+    last resort the file's own date -- the same order :class:`Library` trusts.
+    """
+    path = Path(path)
+    stamp = name_date(path.name)
+    if stamp is None:
+        native = mp4.manifest(path) or {}
+        stamp = plausible(local_when(parse_creation(native.get("taken"))))
+    if stamp is None:
+        try:
+            stamp = plausible(datetime.fromtimestamp(path.stat().st_mtime))
+        except OSError:
+            return None
+    return stamp.strftime("%Y-%m-%d") if stamp else None
+
+
+def span(days) -> str:
+    """The tightest date label that still covers the footage.
+
+    ``2026-11-08`` when every clip comes from one day, ``2026-11`` when the days sit in one
+    month, and ``2025-02_2026-11`` when the montage was cut across months -- so a filename
+    always states the range of months and years it was made from.
+    """
+    seen = sorted({str(day)[:10] for day in days
+                   if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(day or ""))})
+    if not seen:
+        return ""
+    if len(seen) == 1:
+        return seen[0]
+    months = sorted({day[:7] for day in seen})
+    return months[0] if len(months) == 1 else f"{months[0]}_{months[-1]}"
+
+
+def span_of(paths) -> str:
+    """The same label for a set of files, from the dates they carry."""
+    return span(capture_day(path) for path in paths)
 
 
 # ---------------------------------------------------------------------- orientation
@@ -262,7 +304,9 @@ class Library:
     # -- metadata cache
 
     def _cache_rows(self) -> dict:
-        data = load(self.cache, CACHE_NAME) or {}
+        # cache/json/dates.json now; cache/dates.json for a cache written before that
+        data = (load(json_dir(self.cache), CACHE_NAME)
+                or load(self.cache, CACHE_NAME) or {})
         if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
             return {}  # written by an older reading of the files: scan again
         rows = data.get("files")
@@ -270,7 +314,7 @@ class Library:
 
     def _save_cache(self, rows: dict) -> None:
         try:
-            save(self.cache, CACHE_NAME, {"version": CACHE_VERSION, "files": rows})
+            save(json_dir(self.cache), CACHE_NAME, {"version": CACHE_VERSION, "files": rows})
         except OSError as exc:  # a read-only project folder must not kill a scan
             log(f"library: could not write cache ({exc})")
 

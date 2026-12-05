@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .segment import parse_scene
-from .util import FFMPEG, log, run
+from .util import FFMPEG, MontageError, log, run
 
 SR = 16000
 MOTION_FPS = 6.0
@@ -131,9 +131,19 @@ def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
 
     ``gray`` lets a caller hand over motion frames it already decoded (see :func:`scan`).
     """
-    samples = audio(manifest["path"]) if manifest["has_audio"] else np.zeros(0, np.float32)
+    name = Path(manifest["path"]).name
+    samples = np.zeros(0, np.float32)
+    if manifest["has_audio"]:
+        try:
+            samples = audio(manifest["path"])
+        except MontageError:  # an audio track that cannot be decoded must not kill the build
+            log(f"no audio decoded from {name}: scoring it on motion alone")
     if gray is None:
-        gray = frames(manifest["path"])
+        try:
+            gray = frames(manifest["path"])
+        except MontageError:  # same for a clip whose picture cannot be decoded
+            log(f"no frames decoded from {name}: no motion for its windows")
+            gray = np.zeros((0, MOTION_H, MOTION_W), np.uint8)
     words = transcribe(manifest["path"]) if use_asr else []
     laughs = laugh_events(manifest["path"]) if use_laugh and manifest["has_audio"] else []
 
