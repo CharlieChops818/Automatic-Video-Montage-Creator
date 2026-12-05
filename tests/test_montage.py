@@ -707,6 +707,84 @@ class NativeProbeTest(unittest.TestCase):
             junk.write_bytes(b"this is not a container" * 4)
             self.assertIsNone(mp4.manifest(junk))
 
+    def _video_track(self, path: Path) -> dict:
+        with open(path, "rb") as fh:
+            moov = next(((s, e) for k, s, e in
+                         mp4._boxes(fh, 0, fh.seek(0, 2)) if k == "moov"), None)
+            tracks = [mp4._track(fh, s, e)
+                      for k, s, e in mp4._boxes(fh, *moov) if k == "trak"]
+        return next(t for t in tracks if t["kind"] == "vide")
+
+    def _durations(self, path: Path, folder: Path) -> tuple[float, float]:
+        """What the header reader reports, and what ffprobe reports, for one file."""
+        native = probe.probe(path, folder / "c-native")
+        with mock.patch.object(mp4, "OFF", True):
+            theirs = probe.probe(path, folder / "c-ffprobe")
+        return native["duration"], theirs["duration"]
+
+    @staticmethod
+    def _boxes(raw: bytes):
+        pos = 0
+        while pos + 8 <= len(raw):
+            size = int.from_bytes(raw[pos:pos + 4], "big")
+            if size < 8 or pos + size > len(raw):
+                raise AssertionError(f"unexpected box layout at {pos}")
+            yield raw[pos + 4:pos + 8], raw[pos:pos + size]
+            pos += size
+
+    def _strip_edits(self, path: Path) -> None:
+        """Rewrite the file without its edit lists, as phone muxers leave a bare ctts."""
+        boxes = list(self._boxes(path.read_bytes()))
+        self.assertEqual(boxes[-1][0], b"moov", "this rewrite needs the moov last")
+        kept = b"".join(box for _, box in boxes[:-1])
+        rebuilt = bytearray()
+        for kind, box in self._boxes(boxes[-1][1][8:]):
+            if kind == b"edts":
+                continue
+            body = box[8:]
+            if kind == b"trak":
+                body = b"".join(inner for inner_kind, inner in self._boxes(body)
+                                if inner_kind != b"edts")
+            rebuilt += (len(body) + 8).to_bytes(4, "big") + kind + body
+        path.write_bytes(kept + (len(rebuilt) + 8).to_bytes(4, "big") + b"moov" + rebuilt)
+
+    def test_an_empty_edit_delays_the_media(self):
+        """-itsoffset makes ffmpeg write an empty first edit; the delay adds to the length."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = self._sample(folder)
+            delayed = folder / "delayed.mp4"
+            # delay the picture only, so the delay shows up in the file's length
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-itsoffset", "0.25",
+                            "-i", str(src), "-i", str(src),
+                            "-map", "0:v", "-map", "1:a", "-c", "copy", str(delayed)],
+                           check=True, capture_output=True)
+            video = self._video_track(delayed)
+            self.assertTrue(video["edits"], "the delay should be an edit list")
+            self.assertEqual(video["edits"][0][1], -1, "the first edit should be empty")
+            native, theirs = self._durations(delayed, folder)
+        self.assertGreater(native, 3.2)  # the delay is counted, not dropped
+        self.assertAlmostEqual(native, theirs, delta=0.001)
+
+    def test_a_reorder_delay_starts_the_track(self):
+        """B-frames leave a ctts delay; with no edit list that delay is the start time."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            clip = folder / "bframes.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-y",
+                            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+                            "-c:v", "libx264", "-preset", "veryfast", "-bf", "3",
+                            "-c:a", "aac", "-shortest", str(clip)],
+                           check=True, capture_output=True)
+            self._strip_edits(clip)
+            video = self._video_track(clip)
+            self.assertEqual(video["edits"], [], "the encode should now have no edit list")
+            self.assertGreater(video["delay"], 0, "the encode should keep a reorder delay")
+            native, theirs = self._durations(clip, folder)
+        self.assertGreater(native, 3.05)  # started late by the reorder delay
+        self.assertAlmostEqual(native, theirs, delta=0.001)
+
     def test_the_duration_follows_the_edit_list(self):
         """A trimmed copy carries an edit list; both readers must count the same length."""
         with tempfile.TemporaryDirectory() as td:
