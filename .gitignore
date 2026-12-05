@@ -10,7 +10,8 @@ montage_out/
 __pycache__/
 *.pyc
 
-# local state
+# local state and screenshots
+artifacts/
 weights.json
 feedback.jsonl
 edl.json

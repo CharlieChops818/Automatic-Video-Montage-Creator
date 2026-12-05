@@ -38,6 +38,13 @@ def _render(args) -> int:
     return 0
 
 
+def _gui(args) -> int:
+    from .gui import serve
+
+    serve(args.host, args.port, not args.no_browser)
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="montage", description="Agentic highlight montage")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -71,6 +78,12 @@ def main(argv=None) -> int:
     render.add_argument("edl")
     render.add_argument("-o", "--out", default="montage.mp4")
     render.set_defaults(func=_render)
+
+    gui = sub.add_parser("gui", help="browser UI for picking folders and building a montage")
+    gui.add_argument("--host", default="127.0.0.1", help="bind address (default: this machine only)")
+    gui.add_argument("--port", type=int, default=8765)
+    gui.add_argument("--no-browser", action="store_true", dest="no_browser")
+    gui.set_defaults(func=_gui)
 
     args = parser.parse_args(argv)
     try:

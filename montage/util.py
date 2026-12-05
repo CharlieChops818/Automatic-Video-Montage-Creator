@@ -17,8 +17,20 @@ class MontageError(RuntimeError):
     pass
 
 
+_SINK = None
+
+
 def log(*args) -> None:
-    print("[montage]", *args, file=sys.stderr, flush=True)
+    line = " ".join(str(a) for a in args)
+    print("[montage]", line, file=sys.stderr, flush=True)
+    if _SINK is not None:
+        _SINK(line)
+
+
+def set_log_sink(sink) -> None:
+    """Point log lines at a callback (the GUI's progress pane) as well as stderr."""
+    global _SINK
+    _SINK = sink
 
 
 def have(binary: str) -> bool:

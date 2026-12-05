@@ -39,19 +39,22 @@ def _finish(joined: Path, edl: dict, out: Path, opts: dict) -> None:
     if not music:
         run([FFMPEG, "-v", "error", "-y", "-i", str(joined),
              "-af", f"loudnorm=I={lufs}:TP=-1.5:LRA=11",
-             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)])
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+             "-movflags", "+faststart", str(out)])
         return
     offset = float(music.get("offset", 0.0))
     volume = float(music.get("volume", 0.45))
-    chain = ("[0:a]asplit=2[speech][key];"
-             f"[1:a]volume={volume}[bed];"
+    # force stereo before the mix, otherwise amix collapses to the mono source layout
+    chain = ("[0:a]aformat=channel_layouts=stereo,asplit=2[speech][key];"
+             f"[1:a]aformat=channel_layouts=stereo,volume={volume}[bed];"
              "[bed][key]sidechaincompress=threshold=0.03:ratio=8:attack=5:release=250[ducked];"
              "[speech][ducked]amix=inputs=2:duration=first:dropout_transition=0,"
              f"loudnorm=I={lufs}:TP=-1.5:LRA=11[mix]")
     run([FFMPEG, "-v", "error", "-y", "-i", str(joined),
          "-ss", f"{offset:.3f}", "-i", music["file"], "-filter_complex", chain,
          "-map", "0:v", "-map", "[mix]", "-c:v", "copy", "-c:a", "aac",
-         "-b:a", "192k", "-ar", "48000", "-shortest", str(out)])
+         "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart",
+         "-shortest", str(out)])
 
 
 def render(edl: dict, out: str | Path, crf: int = 20,

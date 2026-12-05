@@ -26,10 +26,28 @@ in/out points, score, signals and transcript excerpt).
 | `python -m montage run <paths> --target 45` | analyze → select → critique/revise → timeline → render |
 | `python -m montage analyze <paths> --out windows.json` | dump scored candidate windows, no render |
 | `python -m montage render edl.json -o out.mp4` | render an existing timeline |
+| `python -m montage gui` | local browser picker: choose folders and videos, then build |
 
 Useful `run` flags: `--goal "45s vertical reel"` (duration + orientation in plain English),
 `--per-source 2` (max clips per file), `--min-dur/--max-dur`, `--asr` (Whisper speech signals),
 `--laugh` (laughter model), `--no-render`, `--cache DIR`.
+
+## Browser GUI
+
+```bash
+python -m montage gui          # opens http://127.0.0.1:8765
+```
+
+Browse to a folder, tick the videos (the scan lists **only video files**, and includes subfolders
+unless you untick that), use *Add all shown* to pull files from several folders, then *Build
+montage*. Progress streams into the page, the finished mp4 plays inline and is written to
+`montage_out/`. The server is bound to localhost and reads paths on the machine running it.
+
+*Choose videos…* opens the system file picker — on Windows, Explorer's dialog — in the process
+running the server, so picked videos land in the selection without typing their paths, from any
+folder on the machine. It needs `tkinter` (python.org and Microsoft Store installers include it;
+check with `python -c "import tkinter"`) and a desktop session, and says so when either is missing.
+The dialog is modal to its request, so the page reads *opening dialog…* until you close it.
 
 ## How it decides
 

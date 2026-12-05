@@ -6,8 +6,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
@@ -17,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
-from montage import agent, edl as edlmod, score, selection  # noqa: E402
+from montage import agent, edl as edlmod, gui, score, selection  # noqa: E402
 from montage.util import have  # noqa: E402
 
 
@@ -97,6 +99,69 @@ class EdlTest(unittest.TestCase):
         edl = edlmod.build([{"src": "nope.mp4", "in": 0.0, "out": 1.0}], 1.0)
         with self.assertRaises(Exception):
             edlmod.validate(edl)
+
+
+class GuiTest(unittest.TestCase):
+    def test_listing_lists_only_videos_and_recurses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sub").mkdir()
+            (root / "a.mp4").write_bytes(b"x")
+            (root / "notes.txt").write_bytes(b"x")
+            (root / "song.mp3").write_bytes(b"x")
+            (root / "sub" / "c.mov").write_bytes(b"x")
+
+            shallow = gui.listing(str(root), deep=False)
+            self.assertEqual([v["name"] for v in shallow["videos"]], ["a.mp4"])
+            self.assertEqual(shallow["dirs"], ["sub"])
+
+            deep = gui.listing(str(root), deep=True)
+            self.assertEqual(sorted(v["rel"] for v in deep["videos"]), ["a.mp4", "sub/c.mov"])
+
+    def test_listing_rejects_a_missing_folder(self):
+        with self.assertRaises(ValueError):
+            gui.listing("/definitely/not/here")
+
+    def test_deep_scan_stops_at_the_depth_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            deep = Path(td)
+            for i in range(gui.MAX_DEPTH + 2):
+                deep = deep / f"d{i}"
+            deep.mkdir(parents=True)
+            (deep / "far.mp4").write_bytes(b"x")
+            self.assertEqual(gui.listing(td, deep=True)["videos"], [])
+
+    def test_job_config_validates_and_clamps(self):
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "a.mp4"
+            video.write_bytes(b"x")
+            sources, cfg, music = gui.job_config({
+                "sources": [str(video)], "target": 1, "min_dur": 9, "max_dur": 3,
+                "width": "abc", "fit": "nonsense"})
+            self.assertEqual(sources, [str(video)])
+            self.assertEqual(cfg["target"], 2.0)        # clamped to the floor
+            self.assertEqual(cfg["max_dur"], 9.0)        # never below min_dur
+            self.assertEqual((cfg["width"], cfg["fit"]), (1920, "pad"))
+            self.assertIsNone(music)
+
+    def test_pick_videos_keeps_videos_and_closes_the_dialog(self):
+        root = mock.MagicMock()
+        dialog = types.SimpleNamespace(
+            askopenfilenames=lambda **kw: (r"C:\v\a.mp4", r"C:\v\notes.txt", "/tmp/c.mov"))
+        fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
+        with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
+            picked = gui._pick_videos()
+
+        self.assertEqual(picked, [r"C:\v\a.mp4", "/tmp/c.mov"])
+        root.destroy.assert_called()                              # window closed
+        self.assertTrue(gui._DIALOG_LOCK.acquire(blocking=False))  # lock released
+        gui._DIALOG_LOCK.release()
+
+    def test_job_config_rejects_empty_or_missing_sources(self):
+        with self.assertRaises(ValueError):
+            gui.job_config({"sources": []})
+        with self.assertRaises(ValueError):
+            gui.job_config({"sources": ["/nope/missing.mp4"]})
 
 
 @unittest.skipUnless(have("ffmpeg") and have("ffprobe"), "ffmpeg/ffprobe not available")
