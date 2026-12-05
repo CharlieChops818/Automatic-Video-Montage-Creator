@@ -108,6 +108,13 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   is stored in `cache/json/probes/`, one small JSON per file, and reused while the file's size
   and mtime stay the same. A new montage from files you have already built with does no probing;
   the log marks those lines `[cached]`.
+* **Decode once** -- the scene cuts and motion trace from a clip's single decode are kept in
+  `cache/json/traces/`, keyed by the clip, its duration and the scene threshold only. Changing
+  `--max-dur` or the ASR/laughter flags therefore re-cuts windows from that trace instead of
+  decoding the footage again; the per-setting windows live in `cache/json/signals/`, one slot per
+  clip and setting, so two settings never overwrite each other's scan. The log says which it did
+  per file (`cached` / `scanned`) and totals it (`1641 file(s) (1641 cached, 0 decoded)`), so a
+  build that reuses everything never looks like a re-scan.
 * Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
   re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the
   last two, `--skip GLOB` drops anything else).

@@ -849,6 +849,65 @@ class SpanTest(unittest.TestCase):
             self.assertEqual(library.span_of(paths), "2025-02_2026-11")
 
 
+class ScanCacheTest(unittest.TestCase):
+    """A clip is decoded once per threshold, however its windows are cut."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.cache = self.root / "cache"
+        self.path = self.root / "20260119_084325.mp4"
+        self.path.write_bytes(b"x")
+        self.manifest = {"path": str(self.path), "key": "clip0123456789ab",
+                         "duration": 10.0, "has_audio": True, "size": 1}
+        self.gray = np.zeros((60, signals.MOTION_H, signals.MOTION_W), np.uint8)
+        self.scans = []
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _analyze(self, window_max):
+        def scan(*_args, **_kwargs):
+            self.scans.append(window_max)
+            return [], self.gray
+        with mock.patch.object(probe, "probe", return_value=dict(self.manifest)), \
+                mock.patch.object(signals, "scan", side_effect=scan), \
+                mock.patch.object(signals, "collect",
+                                  side_effect=lambda m, wins, **k: (wins, [])):
+            return agent._analyze_file(self.path, self.cache, False, False, 0.25, window_max)
+
+    def test_a_new_window_length_reuses_the_decode(self):
+        self._analyze(8.0)
+        self._analyze(12.0)
+        self._analyze(8.0)
+        self.assertEqual(len(self.scans), 1, "only the first build should decode the clip")
+        slots = sorted(p.name for p in (self.cache / "json" / "signals").iterdir())
+        self.assertEqual(len(slots), 2, "each window length keeps its own slot")
+
+    def test_a_single_slot_cache_is_adopted_without_a_new_scan(self):
+        cdir = self.cache / "json" / "signals"
+        cdir.mkdir(parents=True)
+        key = util.key("v2", False, False, 0.25, 8.0, self.manifest["duration"])
+        saved = {"key": key, "windows": [{"start": 0.0, "end": 2.0, "dur": 2.0}], "words": {}}
+        (cdir / f"{self.manifest['key']}.json").write_text(json.dumps(saved))
+        wins, _words, cached = self._analyze(8.0)
+        self.assertTrue(cached, "a cache hit should be reported as one")
+        self.assertEqual(self.scans, [], "an existing slot must not cost a decode")
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(len(list(cdir.glob(f"{self.manifest['key']}.*.json"))), 1,
+                         "the old entry should be re-saved under its own key")
+
+    def test_window_motion_matches_the_frames_it_replaces(self):
+        rng = np.random.default_rng(0)
+        gray = rng.integers(0, 255, (40, 4, 4), dtype=np.uint8)
+        trace = signals.motion_trace(gray)
+        for t0, t1 in ((0.0, 2.0), (1.5, 3.0), (4.0, 4.25)):
+            seg = gray[int(t0 * signals.MOTION_FPS):int(t1 * signals.MOTION_FPS)].astype(np.int16)
+            want = (float(np.abs(np.diff(seg, axis=0)).mean(axis=(1, 2)).mean())
+                    if seg.shape[0] > 1 else 0.0)
+            self.assertAlmostEqual(signals.motion_of(trace, t0, t1), want, places=9)
+
+
 class BrokenClipTest(unittest.TestCase):
     """A clip whose audio or picture cannot be decoded still gets windows, not an abort."""
 
@@ -936,7 +995,8 @@ class LegacyCacheTest(unittest.TestCase):
             with patches[0], patches[1], patches[2], patches[3]:
                 first = agent.analyze([str(src)], cache=cache, workers=1)
             scan_file = next((cache / "json" / "signals").glob("*.json"))
-            old = cache / scan_file.stem  # the old layout: cache/<key>/signals.json
+            # the old layout: cache/<clip key>/signals.json, keyed by the clip alone
+            old = cache / scan_file.stem.split(".")[0]
             old.mkdir()
             shutil.move(str(scan_file), str(old / "signals.json"))
             with mock.patch.object(probe, "run", return_value=self.PAYLOAD), mock.patch.object(

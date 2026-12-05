@@ -93,6 +93,24 @@ def laugh_events(path: str, threshold: float = 0.6) -> list[dict]:
     return [e for e in (events or []) if e.get("score", 0) >= threshold]
 
 
+def motion_trace(gray: np.ndarray) -> list[float]:
+    """Per-frame mean change, so a window's motion outlives the decoded frames.
+
+    Twelve kilobytes per clip instead of the ~10 MB of gray frames, and enough to
+    rebuild every window's ``motion`` exactly (see :func:`motion_of`).
+    """
+    if gray.shape[0] < 2:
+        return []
+    diffs = np.abs(np.diff(gray.astype(np.int16), axis=0)).mean(axis=(1, 2))
+    return [float(value) for value in diffs]
+
+
+def motion_of(trace: list[float], t0: float, t1: float) -> float:
+    """Mean frame change inside a window, from :func:`motion_trace` output."""
+    part = trace[int(t0 * MOTION_FPS):int(t1 * MOTION_FPS) - 1]
+    return float(np.mean(part)) if len(part) else 0.0
+
+
 def _audio_feats(samples: np.ndarray, t0: float, t1: float) -> dict:
     seg = samples[int(t0 * SR):int(t1 * SR)]
     hop = SR // 10
@@ -103,14 +121,6 @@ def _audio_feats(samples: np.ndarray, t0: float, t1: float) -> dict:
     db = 20 * np.log10(rms + 1e-9)
     return {"peak_db": float(db.max()), "mean_db": float(db.mean()),
             "rise": float(db.max() - np.median(db))}
-
-
-def _motion_feats(gray: np.ndarray, t0: float, t1: float) -> dict:
-    seg = gray[int(t0 * MOTION_FPS):int(t1 * MOTION_FPS)].astype(np.int16)
-    if seg.shape[0] < 2:
-        return {"motion": 0.0}
-    diffs = np.abs(np.diff(seg, axis=0)).mean(axis=(1, 2))
-    return {"motion": float(diffs.mean())}
 
 
 def _speech_feats(words: list[dict], t0: float, t1: float) -> dict:
@@ -125,11 +135,14 @@ def _laugh_feats(events: list[dict], t0: float, t1: float) -> dict:
 
 
 def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
-            use_laugh: bool = False, gray: np.ndarray | None = None
+            use_laugh: bool = False, gray: np.ndarray | None = None,
+            motion: list[float] | None = None
             ) -> tuple[list[dict], list[dict]]:
     """Attach raw features to each window; also return word timestamps if transcribed.
 
-    ``gray`` lets a caller hand over motion frames it already decoded (see :func:`scan`).
+    ``gray`` lets a caller hand over motion frames it already decoded (see :func:`scan`),
+    and ``motion`` hands over a :func:`motion_trace` from an earlier decode, which is what
+    a cached build uses so a new window length costs no decoding.
     """
     name = Path(manifest["path"]).name
     samples = np.zeros(0, np.float32)
@@ -138,12 +151,14 @@ def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
             samples = audio(manifest["path"])
         except MontageError:  # an audio track that cannot be decoded must not kill the build
             log(f"no audio decoded from {name}: scoring it on motion alone")
-    if gray is None:
-        try:
-            gray = frames(manifest["path"])
-        except MontageError:  # same for a clip whose picture cannot be decoded
-            log(f"no frames decoded from {name}: no motion for its windows")
-            gray = np.zeros((0, MOTION_H, MOTION_W), np.uint8)
+    if motion is None:
+        if gray is None:
+            try:
+                gray = frames(manifest["path"])
+            except MontageError:  # same for a clip whose picture cannot be decoded
+                log(f"no frames decoded from {name}: no motion for its windows")
+                gray = np.zeros((0, MOTION_H, MOTION_W), np.uint8)
+        motion = motion_trace(gray)
     words = transcribe(manifest["path"]) if use_asr else []
     laughs = laugh_events(manifest["path"]) if use_laugh and manifest["has_audio"] else []
 
@@ -151,7 +166,7 @@ def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
     for win in wins:
         feats = _audio_feats(samples, win["start"], win["end"]) if samples.size else {
             "peak_db": -120.0, "mean_db": -120.0, "rise": 0.0}
-        feats.update(_motion_feats(gray, win["start"], win["end"]))
+        feats.update({"motion": motion_of(motion, win["start"], win["end"])})
         if words:
             feats.update(_speech_feats(words, win["start"], win["end"]))
         if laughs:

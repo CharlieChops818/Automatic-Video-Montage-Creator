@@ -46,29 +46,75 @@ def _targets(sources) -> list:
     return [sources] if isinstance(sources, (str, Path)) else list(sources)
 
 
+def _windows_name(cache_key: str, manifest: dict) -> str:
+    """One window slot per clip *and* scan setting.
+
+    The name used to be the clip's key alone, so a build with another ``max_dur`` (8s here,
+    12s there) rewrote the same file and neither setting could ever stay cached.
+    """
+    return f"{manifest['key']}.{cache_key[:8]}"
+
+
+def _cached_windows(cache, manifest: dict, cache_key: str):
+    """Saved windows for these settings, adopting an entry written before the slots.
+
+    Older caches hold one file per clip -- ``cache/json/signals/<key>.json``, or
+    ``cache/<key>/signals.json`` from before the folder moved -- and those are still read
+    and then re-saved under the scoped name, so the next build looks in one place.
+    """
+    cdir = json_dir(cache) / "signals"
+    name = _windows_name(cache_key, manifest)
+    saved = (load(cdir, name)
+             or load(cdir, manifest["key"])
+             or load(Path(cache) / manifest["key"], "signals"))
+    if not saved or saved.get("key") != cache_key:
+        return None
+    if not (cdir / f"{name}.json").exists():
+        save(cdir, name, saved)
+    return saved
+
+
+def _trace(cache, manifest: dict, threshold: float) -> dict:
+    """Scene cuts and the motion trace: the expensive decode, cached on its own terms.
+
+    Its key holds only what changes those numbers -- the clip's content key, its duration
+    and the scene threshold -- so a different ``max_dur``, ASR or laughter setting rebuilds
+    windows from the trace instead of decoding the clip again.
+    """
+    tdir = json_dir(cache) / "traces"
+    key = hashkey("t1", threshold, manifest["duration"])
+    name = f"{manifest['key']}.{key[:8]}"
+    saved = load(tdir, name)
+    if saved and saved.get("key") == key:
+        return saved
+    cuts, gray = signals.scan(manifest["path"], threshold)
+    trace = {"key": key, "cuts": cuts, "motion": signals.motion_trace(gray)}
+    save(tdir, name, trace)
+    return trace
+
+
 def _analyze_file(path, cache, use_asr, use_laugh, threshold,
-                  window_max) -> tuple[str, list[dict], dict]:
-    """One file: probe, decode once for cuts and motion, score -- or reuse its cache."""
+                  window_max) -> tuple[list[dict], dict, bool]:
+    """One file: probe, reuse its scans -- or decode once, score, and cache both halves.
+
+    The flag says whether the windows came from the cache, so a build that reuses every
+    clip can say so instead of looking like it decoded the whole library again.
+    """
     check_cancel()
     manifest = probe.probe(path, cache)
-    cdir = json_dir(cache) / "signals"
     cache_key = hashkey("v2", use_asr, use_laugh, threshold, window_max,
                         manifest["duration"])
-    # the scans moved into cache/json/signals; a cache from before that is still read
-    # from cache/<key>/signals.json, so an existing scan is never silently redone
-    cached = (load(cdir, manifest["key"])
-              or load(Path(cache) / manifest["key"], "signals"))
-    if cached and cached.get("key") == cache_key:
-        log(f"cached signals for {path.name}")
-        return manifest["path"], cached["windows"], cached.get("words") or {}
-    cuts, gray = signals.scan(manifest["path"], threshold)
-    wins = segment.windows(manifest, threshold=threshold, max_dur=window_max, cuts=cuts)
+    cached = _cached_windows(cache, manifest, cache_key)
+    if cached:
+        return cached["windows"], cached.get("words") or {}, True
+    trace = _trace(cache, manifest, threshold)
+    wins = segment.windows(manifest, threshold=threshold, max_dur=window_max,
+                           cuts=trace["cuts"])
     wins, file_words = signals.collect(manifest, wins, use_asr=use_asr, use_laugh=use_laugh,
-                                       gray=gray)
-    save(cdir, manifest["key"], {"key": cache_key, "windows": wins,
-                                 "words": {manifest["path"]: file_words}})
-    return (manifest["path"], wins,
-            {manifest["path"]: file_words} if file_words else {})
+                                       motion=trace["motion"])
+    save(json_dir(cache) / "signals", _windows_name(cache_key, manifest),
+         {"key": cache_key, "windows": wins, "words": {manifest["path"]: file_words}})
+    return wins, ({manifest["path"]: file_words} if file_words else {}), False
 
 
 def analyze(sources, cache="cache", use_asr: bool = False, use_laugh: bool = False,
@@ -87,28 +133,30 @@ def analyze(sources, cache="cache", use_asr: bool = False, use_laugh: bool = Fal
 
     count = max(1, min(int(workers or WORKERS), len(files)))
     args = (cache, use_asr, use_laugh, threshold, window_max)
-    total, done = len(files), 0
+    total, done, reused = len(files), 0, 0
     done_lock = threading.Lock()
 
     def one(path: Path):
-        """Analyze one file, then report ``x/y`` with its full path, folder included."""
-        nonlocal done
-        result = _analyze_file(path, *args)
+        """Analyze one file, then report ``x/y``, its full path, and cache or decode."""
+        nonlocal done, reused
+        wins, file_words, cached = _analyze_file(path, *args)
         with done_lock:
             done += 1
             step = done
-        log(f"probed {step}/{total}: {path}")
-        return result
+            reused += cached
+        log(f"{'cached' if cached else 'scanned'} {step}/{total}: {path}")
+        return wins, file_words
 
     with ThreadPoolExecutor(max_workers=count) as pool:
         results = list(pool.map(one, files))
 
     windows, words = [], {}
-    for _, wins, file_words in results:
+    for wins, file_words in results:
         windows.extend(wins)
         words.update(file_words)
 
-    log(f"{len(windows)} candidate windows from {len(files)} file(s)")
+    log(f"{len(windows)} candidate windows from {len(files)} file(s) "
+        f"({reused} cached, {total - reused} decoded)")
     return windows, words
 
 
