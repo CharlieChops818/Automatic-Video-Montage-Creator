@@ -11,10 +11,8 @@ from urllib.parse import parse_qs, urlparse
 
 from . import agent, library, pick
 from .probe import VIDEO_EXT
-from .util import (FFMPEG, FFPROBE, Cancelled, cancel, cancel_clear, have, log,
-                    set_log_sink)
-
-OUT_DIR = Path("montage_out")
+from .util import (FFMPEG, FFPROBE, JSON_DIR, VIDEO_DIR, Cancelled, cancel,
+                    cancel_clear, have, log, set_log_sink)
 BINARIES = (FFMPEG, FFPROBE)  # honours MONTAGE_FFMPEG / MONTAGE_FFPROBE
 _DIALOG_LOCK = threading.Lock()
 MAX_LIST = 2000
@@ -265,10 +263,11 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
                "per_source": per_source, "montages": _int(payload.get("montages"), 1, 1, 6),
                **shape}
         suffix = orientation if split else ("day" if mode == "day" else "spread")
-        out = OUT_DIR / f"{stem}_{suffix}.mp4"
+        span = library.span(p["day"] for p in picks) or stem
+        out = VIDEO_DIR / f"{span}_{suffix}.mp4"
         jobs.append({"sources": [p["path"] for p in picks], "cfg": cfg, "out": out,
-                     "timeline": out.with_suffix(".edl.json"),
-                     "label": f"{stem} {orientation} ({len(picks)} file(s))"})
+                     "timeline": JSON_DIR / f"{out.stem}.edl.json",
+                     "label": f"{span} {orientation} ({len(picks)} file(s))"})
     if not jobs:
         raise ValueError(f"nothing to build for {payload.get('date') or payload.get('month')}")
     return jobs, music
@@ -365,8 +364,8 @@ class Job:
 
     def snapshot(self) -> dict:
         with self.lock:
-            outputs = [f"/output/{name}?v={int((OUT_DIR / name).stat().st_mtime)}"
-                       for name in self.outputs if (OUT_DIR / name).exists()]
+            outputs = [f"/output/{name}?v={int((VIDEO_DIR / name).stat().st_mtime)}"
+                       for name in self.outputs if (VIDEO_DIR / name).exists()]
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
                     "outputs": outputs, "missing": [b for b in BINARIES if not have(b)]}
@@ -911,13 +910,17 @@ class Handler(BaseHTTPRequestHandler):
                 jobs, music = date_config(payload)
             else:
                 sources, cfg, music = job_config(payload)
-                jobs = [{"sources": sources, "cfg": cfg, "out": OUT_DIR / "montage.mp4",
-                         "timeline": OUT_DIR / "edl.json", "label": "selection"}]
+                span = library.span_of(sources) or "montage"
+                jobs = [{"sources": sources, "cfg": cfg,
+                         "out": VIDEO_DIR / f"{span}_montage.mp4",
+                         "timeline": JSON_DIR / f"{span}_montage.edl.json",
+                         "label": "selection"}]
         except (ValueError, OSError) as exc:
             return self._json({"error": str(exc)}, 400)
         if JOB.busy():
             return self._json({"error": "a build is already running"}, 409)
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+        JSON_DIR.mkdir(parents=True, exist_ok=True)
         JOB.start(jobs, music)
         self._json({"state": "running"})
 
@@ -933,14 +936,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _output(self, name: str) -> None:
-        path = (OUT_DIR / name).resolve()
-        if path.parent != OUT_DIR.resolve() or not path.is_file():
+        path = (VIDEO_DIR / name).resolve()
+        if path.parent != VIDEO_DIR.resolve() or not path.is_file():
             return self._json({"error": "not found"}, 404)
         self._body(path.read_bytes(), "video/mp4")
 
 
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    JSON_DIR.mkdir(parents=True, exist_ok=True)
     missing = [b for b in BINARIES if not have(b)]
     if missing:
         log(f"warning: {' and '.join(missing)} not on PATH; builds will fail "

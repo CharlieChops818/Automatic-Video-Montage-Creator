@@ -16,15 +16,37 @@ export PATH="$PWD/tools:$PATH"         # only if you fetched a portable ffmpeg
 python -m montage run ./samples --target 45 --music music/track.mp3 -o montage.mp4
 ```
 
-That prints a JSON report and writes `montage.mp4` plus `edl.json` (the timeline: every clip's
-in/out points, score, signals and transcript excerpt).
+That prints a JSON report and writes the montage to `montage_out/video/<months>_montage.mp4`, with
+its timeline (every clip's in/out points, score, signals and transcript excerpt) in
+`montage_out/json/`. `-o` and `--edl` still write wherever you point them.
+
+## What gets written where
+
+Videos and the data describing them are kept apart:
+
+```
+montage_out/
+  video/   2026-08-07_day.mp4, 2025-02_2026-11_montage.mp4      rendered montages
+  json/    2026-08-07_day.edl.json, windows.json                timelines and scan dumps
+  logs/                                                        GUI run logs
+cache/
+  json/
+    probes/   <key>.json     one probe manifest per file (duration, dimensions, audio)
+    signals/  <key>.json     one scan per file (windows, loudness, motion, words)
+    dates.json               capture date and orientation per file
+```
+
+A filename always states the range of months and years the footage came from: `2026-08-07` when
+every clip is from one day, `2026-08` when they share a month, and `2025-02_2026-11` when the cut
+spans months. The suffix says how it was chosen -- `_day`, `_spread`, `_vertical`, `_horizontal`,
+`_montage`, and `_2`, `_3` for the extra cuts of `--montages`.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `python -m montage run <paths> --target 45` | analyze → select → critique/revise → timeline → render |
-| `python -m montage analyze <paths> --out windows.json` | dump scored candidate windows, no render |
+| `python -m montage analyze <paths> [--out file]` | dump scored candidate windows to `montage_out/json/windows.json`, no render |
 | `python -m montage render edl.json -o out.mp4` | render an existing timeline |
 | `python -m montage gui` | local browser picker: choose folders and videos, then build |
 
@@ -41,7 +63,8 @@ python -m montage gui          # opens http://127.0.0.1:8765
 Browse to a folder, tick the videos (the scan lists **only video files**, and includes subfolders
 unless you untick that), use *Add all shown* to pull files from several folders, then *Build
 montage*. Progress streams into the page, the finished mp4 plays inline and is written to
-`montage_out/`. The server is bound to localhost and reads paths on the machine running it.
+`montage_out/video/`, with its timeline in `montage_out/json/`. The server is bound to localhost
+and reads paths on the machine running it.
 
 *Choose videos…* opens the system file picker — on Windows, Explorer's dialog — in the process
 running the server, so picked videos land in the selection without typing their paths, from any
@@ -69,18 +92,19 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 * **Orientation** comes from displayed dimensions -- portrait clips are often coded 1920x1080
   with a -90 rotation, so width and height are swapped for quarter turns. `--orientation
   vertical|horizontal` filters; `--split-orientation` writes `2026-11_vertical.mp4` and
-  `2026-11_horizontal.mp4` from one run, and vertical picks default to 1080x1920 fill.
+  `2026-11_horizontal.mp4` from one run (or `2025-02_2026-11_vertical.mp4` when the picks span
+  months), and vertical picks default to 1080x1920 fill.
 * **Dates** are read from filenames first (`DJI_YYYYMMDDHHMMSS`, `YYYYMMDD_HHMMSS`,
   `VID_YYYYMMDD_*`), then the container's `creation_time` converted from UTC to local time,
   then mtime as a flagged last resort. Folder names are never trusted. The first scan probes
-  every file and caches the results in `cache/dates.json`; later scans are instant.
+  every file and caches the results in `cache/json/dates.json`; later scans are instant.
 * **Header first** -- MP4/MOV files are probed by reading their `moov` box in process (~0.7 ms
   per file instead of the ~16 ms a Windows ffprobe process costs); anything else, or anything
   the header cannot describe, falls back to ffprobe. `MONTAGE_NATIVE_PROBE=0` forces ffprobe
   everywhere.
 * **Probe once** -- each file's probe manifest (duration, dimensions, rotation, audio layout)
-  is stored in `cache/probes/`, one small JSON per file, and reused while the file's size and
-  mtime stay the same. A new montage from files you have already built with does no probing;
+  is stored in `cache/json/probes/`, one small JSON per file, and reused while the file's size
+  and mtime stay the same. A new montage from files you have already built with does no probing;
   the log marks those lines `[cached]`.
 * Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
   re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the

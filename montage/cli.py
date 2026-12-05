@@ -5,8 +5,14 @@ import argparse
 import json
 from pathlib import Path
 
-from . import agent, edl as edlmod, library, pick, render as rendermod, score
-from .util import MontageError, log
+from . import agent, edl as edlmod, library, pick, probe, render as rendermod, score
+from .util import JSON_DIR, VIDEO_DIR, MontageError, log
+
+
+def _span(sources) -> str:
+    """The month/year range of the files a build draws from, for its filename."""
+    files = [path for source in sources for path in probe.list_media(source)]
+    return library.span_of(files)
 
 
 def _run(args) -> int:
@@ -16,8 +22,11 @@ def _run(args) -> int:
     music = None
     if args.music:
         music = {"file": str(Path(args.music)), "offset": args.music_offset, "volume": 0.45}
-    report = agent.run(args.sources, cfg=cfg, goal=args.goal, out=args.out,
-                       timeline=args.edl, music=music, cache=args.cache,
+    label = _span(args.sources) or "montage"
+    out = Path(args.out) if args.out else VIDEO_DIR / f"{label}_montage.mp4"
+    timeline = Path(args.edl) if args.edl else JSON_DIR / f"{out.stem}.edl.json"
+    report = agent.run(args.sources, cfg=cfg, goal=args.goal, out=out,
+                       timeline=timeline, music=music, cache=args.cache,
                        use_asr=args.asr, use_laugh=args.laugh,
                        do_render=not args.no_render)
     print(json.dumps(report, indent=1))
@@ -27,8 +36,10 @@ def _run(args) -> int:
 def _analyze(args) -> int:
     windows, words = agent.analyze(args.sources, args.cache, args.asr, args.laugh)
     windows = score.score_windows(windows)
-    Path(args.out).write_text(json.dumps({"windows": windows, "words": words}, indent=1))
-    print(f"{len(windows)} windows -> {args.out}")
+    out = Path(args.out) if args.out else JSON_DIR / "windows.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"windows": windows, "words": words}, indent=1))
+    print(f"{len(windows)} windows -> {out}")
     return 0
 
 
@@ -79,7 +90,12 @@ def _print_plan(picks: list[dict]) -> None:
 
 
 def _build(picks: list[dict], cfg: dict, args, out: Path) -> dict:
-    timeline = Path(args.edl) if getattr(args, "edl", None) else out.with_suffix(".edl.json")
+    if getattr(args, "edl", None):
+        timeline = Path(args.edl)
+    elif getattr(args, "out", None):  # an explicit output keeps its timeline beside it
+        timeline = out.with_suffix(".edl.json")
+    else:
+        timeline = JSON_DIR / f"{out.stem}.edl.json"
     music = None
     if getattr(args, "music", None):
         music = {"file": str(Path(args.music)), "offset": args.music_offset, "volume": 0.45}
@@ -120,7 +136,8 @@ def _day(args) -> int:
     cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
            "per_source": args.per_source, "montages": args.montages,
            **pick.shape_for(args.orientation)}
-    out = Path(args.out) if args.out else Path("montage_out") / f"{library.parse_day(args.date)}_day.mp4"
+    label = library.span(p["day"] for p in picks) or library.parse_day(args.date)
+    out = Path(args.out) if args.out else VIDEO_DIR / f"{label}_day.mp4"
     _build(picks, cfg, args, out)
     return 0
 
@@ -146,7 +163,8 @@ def _month(args) -> int:
             out = Path(args.out)
         else:
             suffix = orientation if args.split_orientation else "spread"
-            out = Path("montage_out") / f"{month}_{suffix}.mp4"
+            label = library.span(p["day"] for p in picks) or month
+            out = VIDEO_DIR / f"{label}_{suffix}.mp4"
         _build(picks, cfg, args, out)
         made += 1
     if not made:
@@ -177,8 +195,10 @@ def main(argv=None) -> int:
     run.add_argument("--per-source", type=int, default=2, dest="per_source")
     run.add_argument("--music")
     run.add_argument("--music-offset", type=float, default=0.0, dest="music_offset")
-    run.add_argument("-o", "--out", default="montage.mp4")
-    run.add_argument("--edl", default="edl.json")
+    run.add_argument("-o", "--out", default=None,
+                     help="output file (default: montage_out/video/<months>_montage.mp4)")
+    run.add_argument("--edl", default=None,
+                     help="timeline file (default: montage_out/json/<name>.edl.json)")
     run.add_argument("--cache", default="cache")
     run.add_argument("--asr", action="store_true", help="Whisper speech signals")
     run.add_argument("--laugh", action="store_true", help="laughter/applause model")
@@ -189,7 +209,8 @@ def main(argv=None) -> int:
 
     analyze = sub.add_parser("analyze", help="dump scored windows as JSON")
     analyze.add_argument("sources", nargs="+")
-    analyze.add_argument("--out", default="windows.json")
+    analyze.add_argument("--out", default=None,
+                         help="dump file (default: montage_out/json/windows.json)")
     analyze.add_argument("--cache", default="cache")
     analyze.add_argument("--asr", action="store_true")
     analyze.add_argument("--laugh", action="store_true")
