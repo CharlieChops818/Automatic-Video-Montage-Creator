@@ -824,6 +824,21 @@ class SpanTest(unittest.TestCase):
             self.assertEqual(library.capture_day(path), "2026-01-19")
             self.assertEqual(library.span_of([path]), "2026-01-19")
 
+    def test_naming_a_build_fills_the_rows_a_scan_would_read(self):
+        meta = {"width": 1920, "height": 1080, "rotation": 0, "duration": 4.0, "taken": None}
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / "cache"
+            paths = [Path(td) / name for name in ("20260119_084325.mp4", "20261108120000.mp4")]
+            for path in paths:
+                path.write_bytes(b"x")
+            with mock.patch.object(library, "_probe_meta", return_value=dict(meta)) as probed:
+                self.assertEqual(library.span_of(paths, cache=cache), "2026-01_2026-11")
+                rows = library.Library(cache=cache).metadata(paths)
+            self.assertEqual(probed.call_count, len(paths))  # read once, then cached
+            self.assertEqual(rows[str(paths[0])]["width"], 1920)
+            self.assertEqual(library.Library(cache=cache).orientation_map(paths)[str(paths[0])],
+                             "landscape")
+
     def test_a_build_of_files_from_two_months_is_named_for_both(self):
         with tempfile.TemporaryDirectory() as td:
             names = ("20261108120000.mp4", "20250216120000.mp4")

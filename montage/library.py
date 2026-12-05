@@ -125,23 +125,36 @@ def parse_day(text: str) -> str:
         raise ValueError(f"day must look like 2026-11-08, not {text!r}") from exc
 
 
+def _stamp(path: Path, row: dict) -> tuple[datetime | None, str]:
+    """Capture time and where it came from: filename, then header, then mtime.
+
+    The one reading of "when was this shot" that :class:`Library` and
+    :func:`capture_day` share, so a cached row and a fresh read never disagree.
+    """
+    stamp = name_date(path.name)  # naive local wall-clock
+    if stamp is not None:
+        return stamp, "filename"
+    stamp = plausible(local_when(parse_creation(row.get("taken"))))
+    if stamp is not None:
+        return stamp, "meta"
+    try:
+        stamp = plausible(datetime.fromtimestamp(path.stat().st_mtime))
+    except OSError:
+        return None, "mtime"
+    return stamp, "mtime"
+
+
 def capture_day(path: str | Path) -> str | None:
     """The day one file was shot: filename, then the MP4 header, then mtime.
 
     Naming a montage must not cost an ffprobe per file, so this reads only what is free:
     the camera timestamp in the name, the header's ``creation_time`` (in process), and as a
-    last resort the file's own date -- the same order :class:`Library` trusts.
+    last resort the file's own date -- the same order :class:`Library` trusts. Pass a cache
+    root to :func:`span_of` when the reads should be kept for later scans.
     """
     path = Path(path)
-    stamp = name_date(path.name)
-    if stamp is None:
-        native = mp4.manifest(path) or {}
-        stamp = plausible(local_when(parse_creation(native.get("taken"))))
-    if stamp is None:
-        try:
-            stamp = plausible(datetime.fromtimestamp(path.stat().st_mtime))
-        except OSError:
-            return None
+    row = {} if name_date(path.name) else (mp4.manifest(path) or {})
+    stamp, _ = _stamp(path, row)
     return stamp.strftime("%Y-%m-%d") if stamp else None
 
 
@@ -162,9 +175,17 @@ def span(days) -> str:
     return months[0] if len(months) == 1 else f"{months[0]}_{months[-1]}"
 
 
-def span_of(paths) -> str:
-    """The same label for a set of files, from the dates they carry."""
-    return span(capture_day(path) for path in paths)
+def span_of(paths, cache: str | Path | None = None) -> str:
+    """The same label for a set of files, from the dates they carry.
+
+    With a cache root the days come from -- and are written into -- the library's
+    metadata cache, so naming a build also fills the date and orientation rows a later
+    day or month scan would otherwise read again.
+    """
+    paths = [Path(path) for path in paths]
+    if cache is None:
+        return span(capture_day(path) for path in paths)
+    return span(Library(cache=cache).days(paths).values())
 
 
 # ---------------------------------------------------------------------- orientation
@@ -350,6 +371,20 @@ class Library:
             self._save_cache(cache)
         return rows
 
+    def days(self, paths: list[Path]) -> dict[str, str]:
+        """The day each file was shot, filling the cache a scan would read.
+
+        Every file gets a header read here, including the ones whose name already carries
+        a date, because the same row holds the dimensions a day or month scan needs.
+        """
+        rows = self.metadata(paths)
+        found: dict[str, str] = {}
+        for path in paths:
+            stamp, _ = _stamp(path, rows.get(str(path)) or {})
+            if stamp is not None:
+                found[str(path)] = stamp.strftime("%Y-%m-%d")
+        return found
+
     def orientation_map(self, paths: list[Path], probe: bool = False) -> dict[str, str | None]:
         """Orientation per path; probe=False answers only from what the cache knows."""
         rows = self.metadata(paths) if probe else self._cache_rows()
@@ -376,17 +411,7 @@ class Library:
 
     @staticmethod
     def _entry(path: Path, row: dict) -> dict | None:
-        stamp = name_date(path.name)  # naive local wall-clock
-        source = "filename"
-        if stamp is None:
-            stamp = plausible(local_when(parse_creation(row.get("taken"))))
-            source = "meta"
-        if stamp is None:
-            try:
-                stamp = plausible(datetime.fromtimestamp(path.stat().st_mtime))
-            except OSError:
-                return None
-            source = "mtime"
+        stamp, source = _stamp(path, row)
         if stamp is None:  # nothing believable: the file cannot be placed on a calendar
             return None
         width, height = int(row.get("width") or 0), int(row.get("height") or 0)

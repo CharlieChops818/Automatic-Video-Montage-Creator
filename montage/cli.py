@@ -35,7 +35,7 @@ def _run(args) -> int:
     sources = _sources(args)
     if not sources:
         raise ValueError(f"nothing left in {', '.join(args.sources)}: every file is excluded")
-    label = library.span_of(sources) or "montage"
+    label = library.span_of(sources, cache=args.cache) or "montage"
     out = Path(args.out) if args.out else VIDEO_DIR / f"{label}_montage.mp4"
     timeline = Path(args.edl) if args.edl else JSON_DIR / f"{out.stem}.edl.json"
     report = agent.run(sources, cfg=cfg, goal=args.goal, out=out,

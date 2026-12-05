@@ -97,7 +97,9 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 * **Dates** are read from filenames first (`DJI_YYYYMMDDHHMMSS`, `YYYYMMDD_HHMMSS`,
   `VID_YYYYMMDD_*`), then the container's `creation_time` converted from UTC to local time,
   then mtime as a flagged last resort. Folder names are never trusted. The first scan probes
-  every file and caches the results in `cache/json/dates.json`; later scans are instant.
+  every file and caches the results in `cache/json/dates.json`; naming a `run` output fills the
+  same rows, so a build leaves the date and orientation a later day or month scan reads, and
+  later scans are instant.
 * **Header first** -- MP4/MOV files are probed by reading their `moov` box in process (~0.7 ms
   per file instead of the ~16 ms a Windows ffprobe process costs); anything else, or anything
   the header cannot describe, falls back to ffprobe. `MONTAGE_NATIVE_PROBE=0` forces ffprobe

@@ -910,7 +910,7 @@ class Handler(BaseHTTPRequestHandler):
                 jobs, music = date_config(payload)
             else:
                 sources, cfg, music = job_config(payload)
-                span = library.span_of(sources) or "montage"
+                span = library.span_of(sources, cache="cache") or "montage"
                 jobs = [{"sources": sources, "cfg": cfg,
                          "out": VIDEO_DIR / f"{span}_montage.mp4",
                          "timeline": JSON_DIR / f"{span}_montage.edl.json",
