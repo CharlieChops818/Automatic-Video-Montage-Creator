@@ -38,6 +38,7 @@ CACHE_NAME = "dates"
 CACHE_VERSION = 2  # bumped whenever a cached column changes meaning
 SKIP_DIRS = {"thumb", "thumbs", "thumbnail", "thumbnails"}
 ORIENTATIONS = ("any", "vertical", "square", "horizontal")
+DAY_READY = 3  # at least this many videos on a day and it can be a day montage
 
 _LOWRES = re.compile(r"^local_.*_720p\.(mp4|mov)$", re.I)
 _EXPORT = re.compile(r"^dji_export_", re.I)
@@ -440,6 +441,11 @@ class Library:
 
 
 # ------------------------------------------------------------------------- census
+
+
+def day_ready(total: int) -> bool:
+    """Whether a day holds enough footage to be cut on its own: the panel's day-ready."""
+    return int(total) >= DAY_READY
 
 
 def by_day(entries: list[dict], month: str | None = None,

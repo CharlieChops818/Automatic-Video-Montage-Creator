@@ -134,12 +134,12 @@ def _library(args) -> int:
               f"{sum(d['vertical'] for d in days.values()):>5} "
               f"{sum(d['horizontal'] + d['square'] for d in days.values()):>5}")
         for day, row in sorted(days.items()):
-            ready = "*" if row["total"] >= 3 else " "
+            ready = "*" if library.day_ready(row["total"]) else " "
             print(f"  {ready} {day} {row['total']:>5} videos  {row['vertical']:>4} vert  "
                   f"{row['horizontal'] + row['square']:>4} horiz  {row['duration'] / 60:>6.1f} min")
     sources = library.dates_summary(entries)
     print("\ndates from: " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
-    print("* = at least 3 videos, ready for day mode")
+    print(f"* = at least {library.DAY_READY} videos, ready for day mode")
     return 0
 
 

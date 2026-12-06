@@ -320,13 +320,13 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
     table = library.census(entries, month=wanted, orientation=orientation).get(wanted, {})
     days = [{"day": day, "total": row["total"], "vertical": row["vertical"],
              "horizontal": row["horizontal"] + row["square"],
+             "ready": library.day_ready(row["total"]),  # so the page never holds the rule
              "minutes": round(row["duration"] / 60, 1)}
             for day, row in sorted(table.items())]
     return {"roots": roots, "total": len(entries), "months": months, "month": wanted,
             "days": days, "date_sources": library.dates_summary(entries)}
 
 
-DAY_READY = 3  # at least this many videos on a day and the panel marks it ready
 DATE_MODES = ("day", "month", "days")  # the three ways the dates panel asks for a build
 
 
@@ -338,7 +338,7 @@ def ready_days(entries: list[dict], month: str, orientation: str = "any") -> lis
     never sweeps one up.
     """
     days = library.by_day(entries, month, orientation)
-    return [day for day, items in sorted(days.items()) if len(items) >= DAY_READY]
+    return [day for day, items in sorted(days.items()) if library.day_ready(len(items))]
 
 
 def _date_job(picks: list[dict], stem: str, suffix: str, orientation: str,
@@ -382,7 +382,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
                 month = library.parse_month(str(payload.get("month") or ""))
                 ready = ready_days(entries, month, orientation)
                 if not ready:
-                    raise ValueError(f"no day in {month} has at least {DAY_READY} videos")
+                    raise ValueError(f"no day in {month} has at least {library.DAY_READY} videos")
                 for day in ready:
                     picks = pick.day_picks(entries, day, max_clips=max_clips,
                                            orientation=orientation, force=True)
@@ -797,13 +797,13 @@ PAGE = """<!doctype html>
     <input id="libroot" type="text" style="flex:1;min-width:300px" placeholder="folders to scan for dates (semicolon separated)">
     <button onclick="scanLibrary()">Scan library</button>
   </div>
-  <div class="muted" style="margin-top:6px">Days with at least 3 videos are marked day-ready. Spread picks 5-31 files across the month.</div>
+  <div class="muted" style="margin-top:6px">Days marked day-ready can be cut on their own. Spread picks 5-31 files across the month.</div>
   <div id="months" class="list"></div>
   <div class="dates">
     <div id="days" class="list"></div>
     <div id="dateacts">
       <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
-      <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day in this month with at least 3 videos">Build all ready days</button>
+      <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day this month marks day-ready">Build all ready days</button>
     </div>
   </div>
   <div class="row" style="margin-top:10px">
@@ -1343,8 +1343,8 @@ function renderDays() {
   $("alldays").hidden = !lib.month;
   if (!lib.month) return;
   $("spread").textContent = "Spread across " + lib.month;
-  // every day the list marks day-ready: the same >=3 rule the server sweeps up
-  const ready = (lib.days || []).filter((d) => d.total >= 3).length;
+  // the server marks which days are day-ready, so the page never holds the rule
+  const ready = (lib.days || []).filter((d) => d.ready).length;
   $("alldays").textContent = ready
     ? "Build " + ready + " ready day" + (ready === 1 ? "" : "s") : "No ready days";
   $("alldays").disabled = !ready;
@@ -1358,7 +1358,7 @@ function renderDays() {
     const text = document.createElement("span");
     text.className = "muted";
     text.textContent = d.day + " - " + d.total + " video(s), " + d.vertical + "V/" + d.horizontal +
-      "H, " + d.minutes + " min" + (d.total >= 3 ? " - day-ready" : "");
+      "H, " + d.minutes + " min" + (d.ready ? " - day-ready" : "");
     const btn = document.createElement("button");
     btn.textContent = "Day montage";
     btn.onclick = () => buildDate("day", d.day);

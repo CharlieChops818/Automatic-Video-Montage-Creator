@@ -764,6 +764,20 @@ class GuiDatesTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gui.date_config({"mode": "days", "roots": [td], "month": "2026-11"})
 
+    def test_a_day_needs_three_videos_to_be_ready(self):
+        self.assertTrue(library.day_ready(3))
+        self.assertFalse(library.day_ready(2))
+        self.assertTrue(library.day_ready(12))
+
+    def test_the_dates_view_marks_ready_days_for_the_page(self):
+        entries = ([_clip(f"/v/a{i}.mp4", "2026-11-08") for i in range(3)]
+                   + [_clip(f"/v/b{i}.mp4", "2026-11-09") for i in range(2)])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                view = gui.library_view(td, "2026-11")
+        self.assertEqual({d["day"]: d["ready"] for d in view["days"]},
+                         {"2026-11-08": True, "2026-11-09": False})
+
     def test_ready_days_are_the_ones_the_panel_marks(self):
         entries = ([_clip(f"/v/a{i}.mp4", "2026-11-08") for i in range(6)]
                    + [_clip(f"/v/b{i}.mp4", "2026-11-09") for i in range(2)]
@@ -784,6 +798,8 @@ class GuiDatesTest(unittest.TestCase):
     def test_the_dates_panel_offers_every_ready_day_in_one_press(self):
         self.assertIn("buildDate('days')", gui.PAGE)
         self.assertIn('id="alldays"', gui.PAGE)
+        self.assertIn("(d) => d.ready", gui.PAGE)  # the page reads the server's mark
+        self.assertNotIn("d.total >= 3", gui.PAGE)
 
     def test_date_config_rejects_a_bad_month_and_missing_folders(self):
         with tempfile.TemporaryDirectory() as td:
