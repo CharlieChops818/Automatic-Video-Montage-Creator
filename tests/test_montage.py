@@ -1775,6 +1775,26 @@ class LastBuildTest(unittest.TestCase):
         self.assertEqual(reloaded.snapshot()["days"],
                          {"2025-11-03": "done", "2025-11-04": "skipped"})
 
+    def test_the_map_keeps_the_newest_months_and_the_month_a_run_names(self):
+        job = gui.Job()
+        job.days = {"2025-08-04": "done", "2025-09-05": "done", "2025-10-06": "failed"}
+        job._bound_days([{"day": "2025-10-06"}])
+        self.assertEqual(job.snapshot()["days"],
+                         {"2025-09-05": "done", "2025-10-06": "failed"})
+        old = gui.Job()
+        old.days = {"2025-01-05": "done", "2025-10-01": "failed", "2025-11-02": "done"}
+        old._bound_days([{"day": "2025-01-05"}])  # a build of an old month keeps its own day
+        self.assertEqual(len(old.snapshot()["days"]), 3)
+
+    def test_the_next_run_cuts_a_record_that_holds_a_year_of_marks(self):
+        (self.folder / "last.json").write_text(json.dumps({
+            "report": {"clips": 2}, "outputs": ["a.mp4"], "state": "done",
+            "days": {f"2025-{month:02d}-10": "done" for month in range(1, 13)}}))
+        job = gui.Job()  # reading a record seeds the map as it stands; runs keep it bounded
+        job.restore()
+        job._bound_days([{"day": "2025-12-10"}])
+        self.assertEqual(sorted(job.snapshot()["days"]), ["2025-11-10", "2025-12-10"])
+
     def test_a_record_kept_before_the_outcome_was_is_drawn_as_finished(self):
         (self.folder / "last.json").write_text('{"report": {"clips": 2}, "outputs": ["a.mp4"]}')
         self.assertEqual(gui._read_last()["state"], "done")

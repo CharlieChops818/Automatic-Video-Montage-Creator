@@ -341,6 +341,8 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
 
 
 DATE_MODES = ("day", "month", "days")  # the three ways the dates panel asks for a build
+# months of day marks the map keeps, besides the month the run itself names
+DAYS_KEEP = 2
 
 
 def ready_days(entries: list[dict], month: str, orientation: str = "any") -> list[str]:
@@ -629,6 +631,19 @@ class Job:
         if self.last:
             self.days = dict(self.last["days"])
 
+    def _bound_days(self, jobs: list[dict]) -> None:
+        """Cut the marks of months older than the newest DAYS_KEEP, keeping the run's own.
+
+        The map would otherwise hold every month ever swept and ride into the record on
+        each publish. The run's month survives the cut however old it is, so a build of
+        an old month cannot erase the day it just built.
+        """
+        own = {job["day"][:7] for job in jobs if job.get("day")}
+        with self.lock:
+            months = sorted({day[:7] for day in self.days})
+            keep = set(months[-DAYS_KEEP:]) | own
+            self.days = {day: state for day, state in self.days.items() if day[:7] in keep}
+
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
         self._begin()
@@ -637,6 +652,7 @@ class Job:
         # names no day, so it leaves the other days' marks standing.
         for job in jobs:
             self._day(job.get("day"), "queued")
+        self._bound_days(jobs)
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def start_trim(self, edl: dict, out: Path, timeline: Path) -> None:
