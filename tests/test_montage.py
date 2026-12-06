@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 import numpy as np  # noqa: E402
 
 from montage import (agent, cli, edl as edlmod, gui, library, mp4, pick, probe,  # noqa: E402
-                     score, segment, selection, util)
+                     render as rendermod, score, segment, selection, util)
 from montage import signals  # noqa: E402
 from montage.util import MontageError, have  # noqa: E402
 
@@ -1156,6 +1156,62 @@ class ProbeCacheTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(second["duration"], 12.5)
         self.assertTrue(second["has_audio"])
+
+
+class SourceSafetyTest(unittest.TestCase):
+    """A build reads the clips; it must never be able to write over one of them."""
+
+    def test_a_destination_that_names_a_clip_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "20260101_120000.mp4"
+            clip.write_bytes(b"original")
+            edl = edlmod.build([{"src": str(clip), "in": 0.0, "out": 1.0, "dur": 1.0}])
+            scoring = {"file": str(clip)}
+            with_music = edlmod.build([{"src": str(clip), "in": 0.0, "out": 1.0, "dur": 1.0}],
+                                      music=scoring)
+            attempts = (("guard", lambda: util.guard_output(clip, [str(clip)])),
+                        ("timeline", lambda: edlmod.save(edl, clip)),
+                        ("montage", lambda: rendermod.render(edl, clip)),
+                        ("other casing", lambda: rendermod.render(edl, str(clip).upper())),
+                        ("music bed", lambda: rendermod.render(with_music,
+                                                               Path(td) / "out.mp4")))
+            for label, attempt in attempts:
+                with self.subTest(label):
+                    with self.assertRaises(MontageError):
+                        attempt()
+            self.assertEqual(clip.read_bytes(), b"original")  # still the clip
+
+    def test_the_analyze_report_is_refused_over_a_clip(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "20260101_120000.mp4"
+            clip.write_bytes(b"original")
+            args = types.SimpleNamespace(sources=[str(clip)], cache=None, asr=False,
+                                         laugh=False, out=str(clip))
+            with mock.patch.object(cli.agent, "analyze", return_value=([], {})):
+                with self.assertRaises(MontageError):
+                    cli._analyze(args)
+            self.assertEqual(clip.read_bytes(), b"original")  # still the clip
+
+    def test_the_analyze_report_is_written_beside_the_clip(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "20260101_120000.mp4"
+            clip.write_bytes(b"original")
+            report = Path(td) / "windows.json"
+            args = types.SimpleNamespace(sources=[str(clip)], cache=None, asr=False,
+                                         laugh=False, out=str(report))
+            with mock.patch.object(cli.agent, "analyze", return_value=([], {})):
+                self.assertEqual(cli._analyze(args), 0)
+            self.assertEqual(json.loads(report.read_text()), {"windows": [], "words": {}})
+            self.assertEqual(clip.read_bytes(), b"original")
+
+    def test_an_output_beside_the_clips_is_allowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "clip.mp4"
+            clip.write_bytes(b"original")
+            edl = edlmod.build([{"src": str(clip), "in": 0.0, "out": 1.0, "dur": 1.0}])
+            written = edlmod.save(edl, Path(td) / "clip.edl.json")
+            self.assertEqual(written.name, "clip.edl.json")
+            self.assertEqual(clip.read_bytes(), b"original")
 
 
 if __name__ == "__main__":

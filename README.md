@@ -127,6 +127,10 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   same wall-clock (the decoder, not the load, is the cost). A model that is not installed caches
   nothing, so installing it later still works. The GUI's *speech* and *laughter* boxes switch
   them on, or both at once.
+* **Your footage is only ever read** -- a build writes to `montage_out/` (or the `--output`
+  you name) and `cache/`, and nothing else; sources are only ever ffmpeg inputs. A destination
+  that resolves to one of the source clips is refused before anything is opened, so a typo in
+  `--output` or `--edl` cannot truncate a clip.
 * Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
   re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the
   last two, `--skip GLOB` drops anything else).

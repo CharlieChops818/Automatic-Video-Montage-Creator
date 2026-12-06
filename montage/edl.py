@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .util import MontageError
+from .util import MontageError, guard_output
 
 
 def build(clips: list[dict], target: float = 45.0, music: dict | None = None,
@@ -47,7 +47,7 @@ def validate(edl: dict) -> bool:
 
 
 def save(edl: dict, path: str | Path) -> Path:
-    path = Path(path)
+    path = guard_output(path, [c.get("src") for c in edl.get("clips") or []])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(edl, indent=1))
     return path

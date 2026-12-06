@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from . import agent, edl as edlmod, library, pick, render as rendermod, score
-from .util import JSON_DIR, VIDEO_DIR, MontageError, log
+from .util import JSON_DIR, VIDEO_DIR, MontageError, guard_output, log
 
 
 def _sources(args) -> list[Path]:
@@ -49,7 +49,8 @@ def _run(args) -> int:
 def _analyze(args) -> int:
     windows, words = agent.analyze(args.sources, args.cache, args.asr, args.laugh)
     windows = score.score_windows(windows)
-    out = Path(args.out) if args.out else JSON_DIR / "windows.json"
+    out = guard_output(Path(args.out) if args.out else JSON_DIR / "windows.json",
+                       args.sources)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"windows": windows, "words": words}, indent=1))
     print(f"{len(windows)} windows -> {out}")

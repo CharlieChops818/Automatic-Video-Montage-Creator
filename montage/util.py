@@ -39,6 +39,23 @@ class MontageError(RuntimeError):
     pass
 
 
+def guard_output(path, sources) -> Path:
+    """Refuse to use one of the source clips as a destination: footage is only ever read.
+
+    Montages are written to ``montage_out`` and timelines beside it, but ``--output`` and
+    ``--edl`` accept any path, and a destination that names a clip would have ffmpeg truncate
+    a file the library cannot get back. Compared by resolved path, case-insensitively, so a
+    clip reached through another spelling or a different casing is caught too; empty entries
+    (an EDL with no music bed) are skipped rather than turned into a ``None`` path.
+    """
+    target = Path(path).expanduser()
+    wanted = os.path.normcase(str(target.resolve()))
+    for source in sources or ():
+        if source and wanted == os.path.normcase(str(Path(source).expanduser().resolve())):
+            raise MontageError(f"refusing to write {target}: that is a source clip")
+    return target
+
+
 class Cancelled(Exception):
     """The user stopped this run: unwind quietly instead of reporting a failure."""
 

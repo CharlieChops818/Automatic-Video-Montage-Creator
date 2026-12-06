@@ -7,7 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .util import FFMPEG, MontageError, log, run
+from .util import FFMPEG, MontageError, guard_output, log, run
 
 # One segment per core: on a 12-core machine a 21-clip montage went from 114s to 54s
 # and 12 was within 4% of every clip at once, so the core count is the sane default.
@@ -82,7 +82,10 @@ def render(edl: dict, out: str | Path, crf: int = 20,
     opts = edl.get("render", {})
     w, h = int(opts.get("width", 1920)), int(opts.get("height", 1080))
     fps, fit = int(opts.get("fps", 30)), opts.get("fit", "pad")
-    out = Path(out)
+    # Every ffmpeg below writes with -y, and the clips and the music bed are inputs only: a
+    # destination that names one of them is refused before anything is opened.
+    music = (edl.get("music") or {}).get("file")
+    out = guard_output(Path(out), [c.get("src") for c in edl["clips"]] + [music])
     out.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=str(out.parent)) as tmp:
