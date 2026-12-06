@@ -1732,8 +1732,29 @@ class LastBuildTest(unittest.TestCase):
         reloaded = gui.Job()  # the page reloading after the server restarted
         reloaded.restore()
         self.assertEqual(reloaded.snapshot()["days"], sweep.days)
-        reloaded._begin()  # a new run does not inherit the last sweep's marks
-        self.assertEqual(reloaded.snapshot()["days"], {})
+        reloaded._begin()  # starting a run covers no day by itself, so the marks stay
+        self.assertEqual(reloaded.snapshot()["days"], sweep.days)
+        reloaded._own_days([{"day": "2025-11-05"}])  # a run that names days takes the map
+        self.assertEqual(reloaded.snapshot()["days"], {"2025-11-05": "queued"})
+
+    def test_a_trim_keeps_the_marks_of_the_days_it_never_touched(self):
+        (self.video / "2025-11-03_day.mp4").write_bytes(b"x")
+        (self.video / "2025-11-03_trim.mp4").write_bytes(b"x")
+        sweep = gui.Job()
+        sweep.days = {"2025-11-03": "done", "2025-11-04": "failed"}
+        sweep._publish([{"label": "2025-11-03", "montage": 1, "of": 1, "clips": 2,
+                         "duration": 10.0, "target": 10.0, "output": "2025-11-03_day.mp4"}],
+                       ["2025-11-03_day.mp4"], 1, 1, "done")
+        trim = gui.Job()
+        trim.restore()
+        trim._begin()  # a trim names no day
+        trim._publish([{"label": "trimmed", "montage": 1, "of": 1, "clips": 1,
+                        "duration": 4.0, "target": 10.0, "output": "2025-11-03_trim.mp4"}],
+                      ["2025-11-03_trim.mp4"], 1, 1, "done")
+        reloaded = gui.Job()  # the record is now the trim's, and it carries the marks
+        reloaded.restore()
+        self.assertEqual(reloaded.last["outputs"], ["2025-11-03_trim.mp4"])
+        self.assertEqual(reloaded.snapshot()["days"], sweep.days)
 
     def test_a_record_kept_before_the_outcome_was_is_drawn_as_finished(self):
         (self.folder / "last.json").write_text('{"report": {"clips": 2}, "outputs": ["a.mp4"]}')
