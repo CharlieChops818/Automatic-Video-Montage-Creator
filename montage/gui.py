@@ -616,7 +616,7 @@ class Job:
             self.job_started, self.finished = time.time(), None
             self.phase, self.done, self.total = "", 0, 0
             self.eta, self.round = None, (0, 0)
-            # self.days is the last sweep's until a run names days: see _own_days
+            # self.days keeps the last run's marks: a run only marks the days it names
 
     def restore(self) -> None:
         """Pick up the run this server finished last time, and the days its sweep covered.
@@ -629,21 +629,14 @@ class Job:
         if self.last:
             self.days = dict(self.last["days"])
 
-    def _own_days(self, jobs: list[dict]) -> None:
-        """Take the map for a run that names days; a trim or a random cut names none.
-
-        Queued is a state the panel draws from the first poll, and _settle_days turns a
-        day the sweep never reached into "skipped".
-        """
-        days = {job["day"]: "queued" for job in jobs if job.get("day")}
-        if days:
-            with self.lock:
-                self.days = days
-
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
         self._begin()
-        self._own_days(jobs)
+        # a sweep owns its days from the first poll: queued is a state the panel draws, and
+        # _settle_days turns a day it never reached into "skipped". A trim or a random cut
+        # names no day, so it leaves the other days' marks standing.
+        for job in jobs:
+            self._day(job.get("day"), "queued")
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def start_trim(self, edl: dict, out: Path, timeline: Path) -> None:

@@ -1734,8 +1734,6 @@ class LastBuildTest(unittest.TestCase):
         self.assertEqual(reloaded.snapshot()["days"], sweep.days)
         reloaded._begin()  # starting a run covers no day by itself, so the marks stay
         self.assertEqual(reloaded.snapshot()["days"], sweep.days)
-        reloaded._own_days([{"day": "2025-11-05"}])  # a run that names days takes the map
-        self.assertEqual(reloaded.snapshot()["days"], {"2025-11-05": "queued"})
 
     def test_a_trim_keeps_the_marks_of_the_days_it_never_touched(self):
         (self.video / "2025-11-03_day.mp4").write_bytes(b"x")
@@ -1755,6 +1753,27 @@ class LastBuildTest(unittest.TestCase):
         reloaded.restore()
         self.assertEqual(reloaded.last["outputs"], ["2025-11-03_trim.mp4"])
         self.assertEqual(reloaded.snapshot()["days"], sweep.days)
+
+    def test_a_single_day_build_keeps_the_marks_of_the_days_it_did_not_build(self):
+        (self.video / "2025-11-03_day.mp4").write_bytes(b"x")
+        (self.video / "2025-11-04_day.mp4").write_bytes(b"x")
+        sweep = gui.Job()
+        sweep.days = {"2025-11-03": "failed", "2025-11-04": "skipped"}
+        sweep._publish([{"label": "2025-11-04", "montage": 1, "of": 1, "clips": 2,
+                         "duration": 10.0, "target": 10.0, "output": "2025-11-04_day.mp4"}],
+                       ["2025-11-04_day.mp4"], 1, 1, "done")
+        one = gui.Job()
+        one.restore()
+        one._begin()
+        one._day("2025-11-03", "done")  # the only day this run covers
+        one._publish([{"label": "2025-11-03 vertical (2)", "montage": 1, "of": 1,
+                       "clips": 3, "duration": 10.0, "target": 10.0,
+                       "output": "2025-11-03_day.mp4"}],
+                     ["2025-11-03_day.mp4"], 1, 1, "done")
+        reloaded = gui.Job()  # the record is the single day's, and 11-04's mark stayed
+        reloaded.restore()
+        self.assertEqual(reloaded.snapshot()["days"],
+                         {"2025-11-03": "done", "2025-11-04": "skipped"})
 
     def test_a_record_kept_before_the_outcome_was_is_drawn_as_finished(self):
         (self.folder / "last.json").write_text('{"report": {"clips": 2}, "outputs": ["a.mp4"]}')
