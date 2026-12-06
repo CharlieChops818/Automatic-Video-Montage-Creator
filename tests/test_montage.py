@@ -799,7 +799,7 @@ class GuiDatesTest(unittest.TestCase):
         self.assertIn("buildDate('days')", gui.PAGE)
         self.assertIn('id="alldays"', gui.PAGE)
         self.assertIn("(d) => d.ready", gui.PAGE)  # the page reads the server's mark
-        self.assertNotIn("d.total >= 3", gui.PAGE)
+        self.assertNotRegex(gui.PAGE, r"total\s*[<>]=?\s*\d")  # and re-derives nothing
 
     def test_date_config_rejects_a_bad_month_and_missing_folders(self):
         with tempfile.TemporaryDirectory() as td:

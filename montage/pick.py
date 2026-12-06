@@ -53,7 +53,7 @@ def _hour_spread(items: list[dict], count: int,
     return picks
 
 
-def day_picks(entries: list[dict], day: str, max_clips: int = 10, min_day_videos: int = 3,
+def day_picks(entries: list[dict], day: str, max_clips: int = 10,
               orientation: str = "any", force: bool = False,
               seed: int = 0) -> list[dict]:
     """Clips from one day, spread over its hours; refuses a thin day unless forced."""
@@ -62,9 +62,9 @@ def day_picks(entries: list[dict], day: str, max_clips: int = 10, min_day_videos
     label = day if orientation in (None, "", "any") else f"{day} ({orientation})"
     if not pool:
         raise ValueError(f"no videos on {label}")
-    if len(pool) < min_day_videos and not force:
+    if len(pool) < library.DAY_READY and not force:
         raise ValueError(f"{label} has {len(pool)} video(s); day mode wants at least "
-                         f"{min_day_videos} - pass --force to build anyway")
+                         f"{library.DAY_READY} - pass --force to build anyway")
     count = min(max(1, int(max_clips)), len(pool))
     picks = _hour_spread(pool, count, random.Random(seed))
     return sorted(picks, key=lambda e: (e["time"], e["name"]))
