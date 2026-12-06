@@ -118,6 +118,15 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 * **One cache, wherever you run from** -- the cache root defaults to `<project>/cache`, not the
   shell's working directory, so a build started from another folder reads the same index instead
   of silently re-scanning the library; `MONTAGE_CACHE` moves it, and `--cache` overrides both.
+* **Speech and laughter, cached** -- `--asr` (Whisper word timestamps, used for speech density
+  and for snapping cut points to words) and `--laugh` (laughter/applause detection) are the
+  slowest optional steps and neither depends on how windows are cut, so their events are kept
+  per clip in `cache/json/asr/` and `cache/json/laugh/` and reused by every later build. The
+  Whisper model is built once per process and shared by the build's workers instead of once per
+  worker per clip: six short clips on three workers peak at 1.8 GB instead of 3.6 GB, with the
+  same wall-clock (the decoder, not the load, is the cost). A model that is not installed caches
+  nothing, so installing it later still works. The GUI's *speech* and *laughter* boxes switch
+  them on, or both at once.
 * Excluded by default: `LRV_` proxies, `Thumb` folders, `.trashed-*` files, `dji_export_*`
   re-exports and `local_*_720p` downloads (`--include-exports` / `--include-lowres` keep the
   last two, `--skip GLOB` drops anything else).
@@ -149,7 +158,9 @@ short of the target, it loosens the diversity and clip-length limits and re-sele
 ## Requirements
 
 `ffmpeg` and `ffprobe` on PATH (or `MONTAGE_FFMPEG` / `MONTAGE_FFPROBE`), Python 3.10+, numpy.
-Optional: `faster-whisper` for `--asr`, `transformers`+`torch` for `--laugh`.
+Optional: `pip install faster-whisper "av<13"` for `--asr` (faster-whisper 1.2 calls
+`av.open(metadata_errors=...)`, which PyAV dropped in 13, so pin PyAV), and
+`pip install transformers torch` for `--laugh`.
 
 Tests: `python -m unittest discover -s tests -v` (the end-to-end test skips without ffmpeg).
 

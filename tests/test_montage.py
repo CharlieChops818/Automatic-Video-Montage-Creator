@@ -973,6 +973,94 @@ class RunSourcesTest(unittest.TestCase):
             self.assertEqual([Path(p).name for p in cli._sources(args)], [clip.name])
 
 
+class EventCacheTest(unittest.TestCase):
+    def test_words_and_laughs_are_computed_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "clip.mp4"
+            src.write_bytes(b"x" * 64)
+            cache = Path(td) / "cache"
+            manifest = {"path": str(src), "key": "k1", "duration": 3.0, "has_audio": True}
+            window = {"src": str(src), "key": str(src), "start": 0.0, "end": 3.0,
+                      "dur": 3.0, "has_audio": True}
+            calls = {"words": 0, "laughs": 0}
+
+            def words(path):
+                calls["words"] += 1
+                return [{"start": 0.2, "end": 0.8, "word": "hi"}]
+
+            def laughs(path):
+                calls["laughs"] += 1
+                return [{"start": 1.0, "end": 2.0, "score": 0.9}]
+
+            def run(window_max):
+                with mock.patch.object(probe, "probe", return_value=dict(manifest)), \
+                        mock.patch.object(signals, "scan",
+                                          return_value=([], np.zeros((2, 4, 4), np.uint8))), \
+                        mock.patch.object(segment, "windows", return_value=[dict(window)]), \
+                        mock.patch.object(signals, "audio",
+                                          return_value=np.zeros(0, np.float32)), \
+                        mock.patch.object(signals, "transcribe", words), \
+                        mock.patch.object(signals, "laugh_events", laughs):
+                    return agent.analyze([str(src)], cache=cache, use_asr=True, use_laugh=True,
+                                         window_max=window_max, workers=1)
+
+            first, _ = run(8.0)
+            second, _ = run(6.0)  # a new window slot, so only the event cache can answer
+            self.assertEqual(calls, {"words": 1, "laughs": 1})
+            self.assertEqual(first[0]["text"], "hi")
+            self.assertEqual(second[0]["text"], "hi")
+            self.assertTrue(list((cache / "json" / "asr").glob("*.json")))
+            self.assertTrue(list((cache / "json" / "laugh").glob("*.json")))
+
+    def test_a_missing_model_caches_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "clip.mp4"
+            src.write_bytes(b"x" * 64)
+            cache = Path(td) / "cache"
+            manifest = {"path": str(src), "key": "k1", "duration": 3.0, "has_audio": True}
+            window = {"src": str(src), "key": str(src), "start": 0.0, "end": 3.0,
+                      "dur": 3.0, "has_audio": True}
+            with mock.patch.object(probe, "probe", return_value=dict(manifest)), \
+                    mock.patch.object(signals, "scan",
+                                      return_value=([], np.zeros((2, 4, 4), np.uint8))), \
+                    mock.patch.object(segment, "windows", return_value=[dict(window)]), \
+                    mock.patch.object(signals, "audio", return_value=np.zeros(0, np.float32)), \
+                    mock.patch.object(signals, "transcribe", return_value=None), \
+                    mock.patch.object(signals, "laugh_events", return_value=None):
+                agent.analyze([str(src)], cache=cache, use_asr=True, use_laugh=True, workers=1)
+        self.assertFalse((cache / "json" / "asr").exists())
+        self.assertFalse((cache / "json" / "laugh").exists())
+
+    def test_the_whisper_model_is_loaded_once_for_every_clip(self):
+        made = []
+
+        class FakeModel:
+            def __init__(self, size, device=None, compute_type=None, num_workers=None):
+                made.append(size)
+
+            def transcribe(self, path, word_timestamps=False, vad_filter=False):
+                word = types.SimpleNamespace(start=0.0, end=0.5, word=" hi")
+                return iter([types.SimpleNamespace(words=[word])]), None
+
+        fake = types.ModuleType("faster_whisper")
+        fake.WhisperModel = FakeModel
+        signals._asr_model.cache_clear()
+        self.addCleanup(signals._asr_model.cache_clear)
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake}):
+            first = signals.transcribe("a.mp4")
+            second = signals.transcribe("b.mp4")
+        self.assertEqual(made, [signals.ASR_MODEL])  # one load for both clips
+        self.assertEqual(first, second)
+        self.assertEqual(first[0]["word"], "hi")
+
+    def test_a_missing_slot_on_the_default_cache_is_a_miss(self):
+        self.assertIsNone(agent._cached_windows(None, {"key": "nope", "duration": 1.0}, "k"))
+
+    def test_the_page_offers_speech_and_laughter(self):
+        self.assertIn('id="asr"', gui.PAGE)
+        self.assertIn('id="laugh"', gui.PAGE)
+
+
 class LegacyCacheTest(unittest.TestCase):
     """A cache written before its JSON moved into cache/json/ is still read."""
 

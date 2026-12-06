@@ -3,5 +3,7 @@ numpy>=1.24
 # ffmpeg + ffprobe must be on PATH, or set MONTAGE_FFMPEG / MONTAGE_FFPROBE.
 #
 # Optional extras, only needed for the flags that use them:
-#   pip install faster-whisper      # --asr   word timestamps, speech density
+#   pip install faster-whisper "av<13"  # --asr   word timestamps, speech density
+#                                       # (faster-whisper 1.2 breaks on PyAV 13+, which
+#                                       #  dropped av.open(metadata_errors=...))
 #   pip install transformers torch  # --laugh laughter / applause detection

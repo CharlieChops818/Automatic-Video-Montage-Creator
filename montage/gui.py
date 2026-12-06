@@ -308,6 +308,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
         out = VIDEO_DIR / f"{span}_{suffix}.mp4"
         jobs.append({"sources": [p["path"] for p in picks], "cfg": cfg, "out": out,
                      "timeline": JSON_DIR / f"{out.stem}.edl.json",
+                     "asr": bool(payload.get("asr")), "laugh": bool(payload.get("laugh")),
                      "label": f"{span} {orientation} ({len(picks)} file(s))"})
     if not jobs:
         raise ValueError(f"nothing to build for {payload.get('date') or payload.get('month')}")
@@ -344,7 +345,9 @@ class Job:
             for job in jobs:
                 log(f"--- {job.get('label') or 'montage'}")
                 report = agent.run(job["sources"], cfg=job["cfg"], out=job["out"],
-                                   timeline=job["timeline"], music=bed)
+                                   timeline=job["timeline"], music=bed,
+                                   use_asr=bool(job.get("asr")),
+                                   use_laugh=bool(job.get("laugh")))
                 produced = [p.get("output") for p in report.get("parts") or []
                             if p.get("output")]
                 if not produced and report.get("output"):
@@ -502,6 +505,8 @@ PAGE = """<!doctype html>
     <label><input id="mindur" type="number" value="2" min="0.5" step="0.5" style="width:66px"> clip min</label>
     <label><input id="maxdur" type="number" value="8" min="1" step="0.5" style="width:66px"> clip max</label>
     <label><input id="montages" type="number" value="2" min="1" max="6" style="width:48px"> montages</label>
+    <label class="muted" title="Whisper word timestamps: speech density in the score, and cuts snap to words (slow the first time, then cached per clip)"><input id="asr" type="checkbox"> speech</label>
+    <label class="muted" title="laughter and applause from the audio track (slow the first time, then cached per clip)"><input id="laugh" type="checkbox"> laughter</label>
     <select id="orient">
       <option value="1920x1080:pad">landscape 16:9</option>
       <option value="1080x1920:fill">vertical 9:16</option>
@@ -656,7 +661,7 @@ async function start() {
     target: Number($("target").value), per_source: Number($("persource").value),
     min_dur: Number($("mindur").value), max_dur: Number($("maxdur").value),
     width, height, fit, music: $("music").value.trim(),
-    montages: Number($("montages").value),
+    montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
   };
   runBuild(payload);
 }
@@ -774,7 +779,8 @@ function setOrient(value) {
 // The settings survive a refresh: every field is written back to localStorage.
 const SAVED = "montage.inputs";
 const FIELDS = ["path", "libroot", "deep", "maxclips", "videos", "split",
-                "target", "persource", "mindur", "maxdur", "montages", "orient", "music"];
+                "target", "persource", "mindur", "maxdur", "montages", "asr", "laugh",
+                "orient", "music"];
 
 function saveInputs() {
   const out = { orientation: orient };  // not "orient": that id is the size preset
@@ -917,7 +923,7 @@ async function buildDate(mode, day) {
     width, height, fit, per_source: Number($("persource").value),
     target: Number($("target").value) || null,
     music: $("music").value.trim(),
-    montages: Number($("montages").value),
+    montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
   };
   runBuild(payload);
 }
@@ -996,6 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
                 jobs = [{"sources": sources, "cfg": cfg,
                          "out": VIDEO_DIR / f"{span}_montage.mp4",
                          "timeline": JSON_DIR / f"{span}_montage.edl.json",
+                         "asr": bool(payload.get("asr")), "laugh": bool(payload.get("laugh")),
                          "label": "selection"}]
         except (ValueError, OSError) as exc:
             return self._json({"error": str(exc)}, 400)

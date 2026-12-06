@@ -10,7 +10,8 @@ from pathlib import Path
 
 from . import edl as edlmod
 from . import probe, render as rendermod, score, segment, selection, signals
-from .util import Cancelled, check_cancel, json_dir, key as hashkey, load, log, save
+from .util import (Cancelled, cache_root, check_cancel, json_dir, key as hashkey, load,
+                   log, save)
 
 # Decoding is cpu-bound per file, so a few files at a time keeps every core busy without
 # thrashing; results are reassembled in file order, so the plan does not change.
@@ -66,7 +67,7 @@ def _cached_windows(cache, manifest: dict, cache_key: str):
     name = _windows_name(cache_key, manifest)
     saved = (load(cdir, name)
              or load(cdir, manifest["key"])
-             or load(Path(cache) / manifest["key"], "signals"))
+             or load(cache_root(cache) / manifest["key"], "signals"))
     if not saved or saved.get("key") != cache_key:
         return None
     if not (cdir / f"{name}.json").exists():
@@ -93,6 +94,25 @@ def _trace(cache, manifest: dict, threshold: float) -> dict:
     return trace
 
 
+def _cached_events(cache, manifest: dict, kind: str, key: str, compute) -> list[dict]:
+    """Words or laughter events for one clip, cached like the decode.
+
+    Whisper and the laughter model are the slowest optional steps and neither depends on the
+    window settings, so their events are kept per clip and reused by later builds. A model that
+    is not installed answers ``None`` and caches nothing, so installing it later still works.
+    """
+    folder = json_dir(cache) / kind
+    name = f"{manifest['key']}.{key[:8]}"
+    saved = load(folder, name)
+    if saved and saved.get("key") == key:
+        return saved["items"]
+    items = compute()
+    if items is None:
+        return []
+    save(folder, name, {"key": key, "items": items})
+    return items
+
+
 def _analyze_file(path, cache, use_asr, use_laugh, threshold,
                   window_max) -> tuple[list[dict], dict, bool]:
     """One file: probe, reuse its scans -- or decode once, score, and cache both halves.
@@ -110,7 +130,13 @@ def _analyze_file(path, cache, use_asr, use_laugh, threshold,
     trace = _trace(cache, manifest, threshold)
     wins = segment.windows(manifest, threshold=threshold, max_dur=window_max,
                            cuts=trace["cuts"])
-    wins, file_words = signals.collect(manifest, wins, use_asr=use_asr, use_laugh=use_laugh,
+    words = (_cached_events(cache, manifest, "asr", hashkey("asr1", signals.ASR_MODEL),
+                            lambda: signals.transcribe(manifest["path"]))
+             if use_asr else [])
+    laughs = (_cached_events(cache, manifest, "laugh", hashkey("laugh1", signals.LAUGH_THRESHOLD),
+                             lambda: signals.laugh_events(manifest["path"]))
+              if use_laugh and manifest["has_audio"] else [])
+    wins, file_words = signals.collect(manifest, wins, words=words, laughs=laughs,
                                        motion=trace["motion"])
     save(json_dir(cache) / "signals", _windows_name(cache_key, manifest),
          {"key": cache_key, "windows": wins, "words": {manifest["path"]: file_words}})
@@ -210,6 +236,7 @@ def run(sources, cfg: dict | None = None, goal: str | None = None,
     cfg = {**DEFAULTS, **(cfg or {})}
     if goal:
         cfg.update(parse_goal(goal))
+    log(f"speech {'on' if use_asr else 'off'}, laughter {'on' if use_laugh else 'off'}")
     started = time.time()
     targets = [str(s) for s in _targets(sources)]
 

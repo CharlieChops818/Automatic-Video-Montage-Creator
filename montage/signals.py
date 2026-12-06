@@ -1,8 +1,10 @@
 """Tier-1 signals per window: loudness, motion, optional ASR and laughter."""
 from __future__ import annotations
 
+import functools
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +13,11 @@ from .segment import parse_scene
 from .util import FFMPEG, MontageError, log, run
 
 SR = 16000
+ASR_MODEL = "distil-large-v3"
+LAUGH_THRESHOLD = 0.6
+# Decoder workers, one per clip thread the build runs (``agent.WORKERS``), so concurrent
+# transcribe calls are served at once instead of queueing behind a single decoder.
+ASR_WORKERS = max(1, min(4, os.cpu_count() or 1))
 MOTION_FPS = 6.0
 MOTION_W, MOTION_H = 160, 90
 
@@ -58,16 +65,39 @@ def scan(path: str, threshold: float = 0.25) -> tuple[list[float], np.ndarray]:
     return parse_scene(text.decode(errors="replace")), gray
 
 
-def transcribe(path: str, model_size: str = "distil-large-v3") -> list[dict]:
-    """Word timestamps via faster-whisper, if installed."""
+_ASR_LOCK = threading.Lock()
+
+
+@functools.lru_cache(maxsize=1)
+def _asr_model():
+    """The process's Whisper model, built on first use and shared by every worker.
+
+    A folder build with speech on used to build one per worker per clip. ``None`` means
+    faster-whisper is not installed, also remembered so the advice is logged once instead
+    of once per clip. The decoder workers are what make one shared model usable at all:
+    a six-clip folder took 130.2 s with them and 184.5 s without, against 129.0 s for the
+    model-per-clip version it replaced.
+    """
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         log("faster-whisper not installed: skipping ASR (pip install faster-whisper)")
-        return []
-    model = WhisperModel(model_size, device="auto", compute_type="int8")
-    segments, _ = model.transcribe(str(path), word_timestamps=True, vad_filter=True)
+        return None
+    return WhisperModel(ASR_MODEL, device="auto", compute_type="int8",
+                        num_workers=ASR_WORKERS)
+
+
+def transcribe(path: str) -> list[dict] | None:
+    """Word timestamps via faster-whisper; ``None`` when the model is not installed."""
+    with _ASR_LOCK:  # shared by every worker, but built by only one of them
+        model = _asr_model()
+    if model is None:
+        return None
+    # The shared model is safe to call from several workers at once (ctranslate2 keeps the
+    # per-call state itself), and the workers stay parallel like the rest of the pipeline --
+    # serialising these calls measured slower than loading a model per worker used to be.
     words = []
+    segments, _ = model.transcribe(str(path), word_timestamps=True, vad_filter=True)
     for seg in segments:
         for word in seg.words or []:
             words.append({"start": float(word.start), "end": float(word.end),
@@ -75,8 +105,8 @@ def transcribe(path: str, model_size: str = "distil-large-v3") -> list[dict]:
     return words
 
 
-def laugh_events(path: str, threshold: float = 0.6) -> list[dict]:
-    """Laughter/applause events via a transformers audio-event model, if installed."""
+def laugh_events(path: str, threshold: float = LAUGH_THRESHOLD) -> list[dict] | None:
+    """Laughter/applause events via a transformers model; ``None`` when it is unavailable."""
     try:
         from transformers import pipeline
 
@@ -85,10 +115,10 @@ def laugh_events(path: str, threshold: float = 0.6) -> list[dict]:
         result = pipe(str(path))
     except ImportError:
         log("transformers not installed: skipping laughter model")
-        return []
+        return None
     except Exception as exc:  # optional third-party model; a failure must not kill a run
         log(f"laughter model unavailable ({exc}); skipping")
-        return []
+        return None
     events = result.get("events") if isinstance(result, dict) else None
     return [e for e in (events or []) if e.get("score", 0) >= threshold]
 
@@ -134,15 +164,15 @@ def _laugh_feats(events: list[dict], t0: float, t1: float) -> dict:
     return {"laugh": max((float(e["score"]) for e in hits), default=0.0)}
 
 
-def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
-            use_laugh: bool = False, gray: np.ndarray | None = None,
+def collect(manifest: dict, wins: list[dict], words: list[dict] | None = None,
+            laughs: list[dict] | None = None, gray: np.ndarray | None = None,
             motion: list[float] | None = None
             ) -> tuple[list[dict], list[dict]]:
-    """Attach raw features to each window; also return word timestamps if transcribed.
+    """Attach raw features to each window; also hand back the word timestamps used.
 
-    ``gray`` lets a caller hand over motion frames it already decoded (see :func:`scan`),
-    and ``motion`` hands over a :func:`motion_trace` from an earlier decode, which is what
-    a cached build uses so a new window length costs no decoding.
+    ``words`` and ``laughs`` are timed events the caller already holds: the agent caches them
+    per clip, so a rebuild never re-runs Whisper. ``gray`` and ``motion`` work the same way
+    for frames -- a cached build hands over a trace instead of decoding again.
     """
     name = Path(manifest["path"]).name
     samples = np.zeros(0, np.float32)
@@ -159,8 +189,8 @@ def collect(manifest: dict, wins: list[dict], use_asr: bool = False,
                 log(f"no frames decoded from {name}: no motion for its windows")
                 gray = np.zeros((0, MOTION_H, MOTION_W), np.uint8)
         motion = motion_trace(gray)
-    words = transcribe(manifest["path"]) if use_asr else []
-    laughs = laugh_events(manifest["path"]) if use_laugh and manifest["has_audio"] else []
+    words = words or []
+    laughs = laughs or []
 
     out = []
     for win in wins:
