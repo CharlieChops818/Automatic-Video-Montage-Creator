@@ -509,6 +509,7 @@ class PickTest(unittest.TestCase):
         self.assertEqual(len(pick.day_picks(thin, "2026-11-08", force=True)), 2)
         with self.assertRaises(ValueError):
             pick.day_picks(thin, "2026-11-09")
+        self.assertEqual(len(pick.day_picks(self._day(3), "2026-11-08")), 3)  # three is enough
 
     def test_day_mode_counts_the_orientation_before_the_threshold(self):
         mixed = self._day(6) + self._day(2, orientation="vertical")
@@ -739,6 +740,42 @@ class GuiDatesTest(unittest.TestCase):
                                             "date": "2026-11-08", "max_clips": 4,
                                             "montages": 3})
         self.assertEqual(jobs[0]["cfg"]["montages"], 3)
+
+    def test_date_config_builds_every_ready_day_in_one_press(self):
+        entries = ([_clip(f"/v/a{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00") for i in range(6)]
+                   + [_clip(f"/v/b{i}.mp4", "2026-11-09", f"{8 + i:02d}:00:00") for i in range(2)]
+                   + [_clip(f"/v/c{i}.mp4", "2026-11-10", f"{8 + i:02d}:00:00") for i in range(7)])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, music = gui.date_config({"mode": "days", "roots": [td],
+                                               "month": "2026-11", "max_clips": 4})
+        self.assertIsNone(music)
+        # the 6- and 7-video days are ready; the 2-video one is a button of its own
+        self.assertEqual([Path(job["out"]).name for job in jobs],
+                         ["2026-11-08_day.mp4", "2026-11-10_day.mp4"])
+        self.assertEqual([len(job["sources"]) for job in jobs], [4, 4])
+        self.assertTrue(all(job["cfg"]["chrono"] for job in jobs))
+        self.assertTrue(all(job["cfg"]["target"] == 20.0 for job in jobs))
+
+    def test_a_month_without_a_ready_day_says_so(self):
+        entries = [_clip(f"/v/{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00") for i in range(2)]
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                with self.assertRaises(ValueError):
+                    gui.date_config({"mode": "days", "roots": [td], "month": "2026-11"})
+
+    def test_ready_days_are_the_ones_the_panel_marks(self):
+        entries = ([_clip(f"/v/a{i}.mp4", "2026-11-08") for i in range(6)]
+                   + [_clip(f"/v/b{i}.mp4", "2026-11-09") for i in range(2)]
+                   + [_clip(f"/v/c{i}.mp4", "2026-11-10") for i in range(3)]
+                   + [_clip(f"/v/d{i}.mp4", "2026-12-01", orientation="vertical")
+                      for i in range(9)])
+        self.assertEqual(gui.ready_days(entries, "2026-11"), ["2026-11-08", "2026-11-10"])
+        self.assertEqual(gui.ready_days(entries, "2026-12", "horizontal"), [])
+
+    def test_the_dates_panel_offers_every_ready_day_in_one_press(self):
+        self.assertIn("buildDate('days')", gui.PAGE)
+        self.assertIn('id="alldays"', gui.PAGE)
 
     def test_date_config_rejects_a_bad_month_and_missing_folders(self):
         with tempfile.TemporaryDirectory() as td:

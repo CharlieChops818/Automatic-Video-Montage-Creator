@@ -83,7 +83,7 @@ python -m montage month ./footage --month 2026-11 --videos 8
 python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 ```
 
-* **Day mode** uses one day's footage and refuses a day with fewer than 5 videos unless
+* **Day mode** uses one day's footage and refuses a day with fewer than 3 videos unless
   `--force`. Picks rotate through capture hours, so ten clips from a 36-clip day come from
   across the day rather than one burst.
 * **Month mode** deals 5-31 picks (`--videos`, default 8) across the month's shooting days: one

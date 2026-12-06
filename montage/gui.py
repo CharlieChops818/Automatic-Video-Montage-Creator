@@ -304,10 +304,38 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
             "days": days, "date_sources": library.dates_summary(entries)}
 
 
+DAY_READY = 3  # at least this many videos on a day and the panel marks it ready
+
+
+def ready_days(entries: list[dict], month: str, orientation: str = "any") -> list[str]:
+    """The month's days worth a day montage, oldest first.
+
+    The panel's own rule -- it prints "day-ready" for these: at least three videos. A thinner
+    day is still buildable by its own button, which forces the check, but "every ready day"
+    never sweeps one up.
+    """
+    days = library.by_day(entries, month, orientation)
+    return [day for day, items in sorted(days.items()) if len(items) >= DAY_READY]
+
+
+def _date_job(picks: list[dict], stem: str, suffix: str, orientation: str,
+              per_source: int, target: float | None, payload: dict) -> dict:
+    """One date build as a job: its picks, its shape, and a file named for its span."""
+    cfg = {"target": target or len(picks) * pick.SECONDS_PER_VIDEO,
+           "per_source": per_source, "montages": _int(payload.get("montages"), 1, 1, 6),
+           "chrono": True, **_shape(payload, orientation)}
+    span = library.span(p["day"] for p in picks) or stem
+    out = VIDEO_DIR / f"{span}_{suffix}.mp4"
+    return {"sources": [p["path"] for p in picks], "cfg": cfg, "out": out,
+            "timeline": JSON_DIR / f"{out.stem}.edl.json",
+            "asr": bool(payload.get("asr")), "laugh": bool(payload.get("laugh")),
+            "label": f"{span} {orientation} ({len(picks)} file(s))"}
+
+
 def date_config(payload: dict) -> tuple[list[dict], str | None]:
-    """Resolve a day/month request into build jobs -- two of them when splitting."""
+    """Resolve a day/month/every-ready-day request into build jobs -- two when splitting."""
     mode = (payload.get("mode") or "").lower()
-    if mode not in ("day", "month"):
+    if mode not in ("day", "month", "days"):
         raise ValueError(f"unknown mode: {mode!r}")
     roots = _check_roots(payload.get("roots") or payload.get("root") or "")
     entries = library.Library().entries(roots)
@@ -327,32 +355,36 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
     jobs: list[dict] = []
     for orientation in orientations:
         try:
+            if mode == "days":  # one job per ready day: the press that used to be 20 presses
+                month = library.parse_month(str(payload.get("month") or ""))
+                ready = ready_days(entries, month, orientation)
+                if not ready:
+                    raise ValueError(f"no day in {month} has at least {DAY_READY} videos")
+                for day in ready:
+                    picks = pick.day_picks(entries, day, max_clips=max_clips,
+                                           orientation=orientation, force=True)
+                    jobs.append(_date_job(picks, day, "day" if not split else orientation,
+                                          orientation, per_source, target, payload))
+                log(f"ready days {orientation}: {len(ready)} job(s) for {month}")
+                continue
             if mode == "day":
                 day = library.parse_day(str(payload.get("date") or ""))
                 picks = pick.day_picks(entries, day, max_clips=max_clips,
                                        orientation=orientation,
                                        force=bool(payload.get("force")))
-                stem = day
+                jobs.append(_date_job(picks, day, orientation if split else "day",
+                                      orientation, per_source, target, payload))
             else:
                 month = library.parse_month(str(payload.get("month") or ""))
                 picks = pick.month_spread(entries, month, videos=videos,
                                           orientation=orientation)
-                stem = month
+                jobs.append(_date_job(picks, month, orientation if split else "spread",
+                                      orientation, per_source, target, payload))
         except ValueError as exc:
             if not split:
                 raise
             log(f"{orientation}: {exc}")
             continue
-        cfg = {"target": target or len(picks) * pick.SECONDS_PER_VIDEO,
-               "per_source": per_source, "montages": _int(payload.get("montages"), 1, 1, 6),
-               "chrono": True, **_shape(payload, orientation)}
-        suffix = orientation if split else ("day" if mode == "day" else "spread")
-        span = library.span(p["day"] for p in picks) or stem
-        out = VIDEO_DIR / f"{span}_{suffix}.mp4"
-        jobs.append({"sources": [p["path"] for p in picks], "cfg": cfg, "out": out,
-                     "timeline": JSON_DIR / f"{out.stem}.edl.json",
-                     "asr": bool(payload.get("asr")), "laugh": bool(payload.get("laugh")),
-                     "label": f"{span} {orientation} ({len(picks)} file(s))"})
     if not jobs:
         raise ValueError(f"nothing to build for {payload.get('date') or payload.get('month')}")
     return jobs, music
@@ -697,9 +729,10 @@ PAGE = """<!doctype html>
   /* the month's days, with its Spread button beside them instead of below */
   .dates { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px;
     align-items:start; }
-  @media (max-width:620px) {  /* a narrow window: the button above the days, never below */
+  #dateacts { display:flex; flex-direction:column; gap:8px; align-items:stretch; }
+  @media (max-width:620px) {  /* a narrow window: the buttons above the days, never below */
     .dates { grid-template-columns:minmax(0,1fr); }
-    #spread { order:-1; }
+    #dateacts { order:-1; }
   }
 </style></head><body>
 <h1>Montage</h1>
@@ -741,11 +774,14 @@ PAGE = """<!doctype html>
     <input id="libroot" type="text" style="flex:1;min-width:300px" placeholder="folders to scan for dates (semicolon separated)">
     <button onclick="scanLibrary()">Scan library</button>
   </div>
-  <div class="muted" style="margin-top:6px">Days with more than 5 videos are marked day-ready. Spread picks 5-31 files across the month.</div>
+  <div class="muted" style="margin-top:6px">Days with at least 3 videos are marked day-ready. Spread picks 5-31 files across the month.</div>
   <div id="months" class="list"></div>
   <div class="dates">
     <div id="days" class="list"></div>
-    <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
+    <div id="dateacts">
+      <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
+      <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day in this month with at least 3 videos">Build all ready days</button>
+    </div>
   </div>
   <div class="row" style="margin-top:10px">
     <label><input id="maxclips" type="number" value="10" min="1" max="40" style="width:56px"> clips/day</label>
@@ -1281,8 +1317,14 @@ function renderDays() {
   const el = $("days");
   el.textContent = "";
   $("spread").hidden = !lib.month;  // no month scanned, nothing to spread
+  $("alldays").hidden = !lib.month;
   if (!lib.month) return;
   $("spread").textContent = "Spread across " + lib.month;
+  // every day the list marks day-ready: the same >=3 rule the server sweeps up
+  const ready = (lib.days || []).filter((d) => d.total >= 3).length;
+  $("alldays").textContent = ready
+    ? "Build " + ready + " ready day" + (ready === 1 ? "" : "s") : "No ready days";
+  $("alldays").disabled = !ready;
   const head = document.createElement("div");
   head.className = "muted";
   head.textContent = lib.month + " - " + lib.days.length + " day(s) with footage";
@@ -1293,7 +1335,7 @@ function renderDays() {
     const text = document.createElement("span");
     text.className = "muted";
     text.textContent = d.day + " - " + d.total + " video(s), " + d.vertical + "V/" + d.horizontal +
-      "H, " + d.minutes + " min" + (d.total > 5 ? " - day-ready" : "");
+      "H, " + d.minutes + " min" + (d.total >= 3 ? " - day-ready" : "");
     const btn = document.createElement("button");
     btn.textContent = "Day montage";
     btn.onclick = () => buildDate("day", d.day);

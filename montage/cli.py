@@ -134,12 +134,12 @@ def _library(args) -> int:
               f"{sum(d['vertical'] for d in days.values()):>5} "
               f"{sum(d['horizontal'] + d['square'] for d in days.values()):>5}")
         for day, row in sorted(days.items()):
-            ready = "*" if row["total"] > 5 else " "
+            ready = "*" if row["total"] >= 3 else " "
             print(f"  {ready} {day} {row['total']:>5} videos  {row['vertical']:>4} vert  "
                   f"{row['horizontal'] + row['square']:>4} horiz  {row['duration'] / 60:>6.1f} min")
     sources = library.dates_summary(entries)
     print("\ndates from: " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
-    print("* = more than 5 videos, ready for day mode")
+    print("* = at least 3 videos, ready for day mode")
     return 0
 
 
@@ -256,7 +256,7 @@ def main(argv=None) -> int:
     day.add_argument("--max-clips", type=int, default=10, dest="max_clips")
     day.add_argument("--target", type=float, help="seconds (default: 5s per chosen file)")
     day.add_argument("--force", action="store_true",
-                     help="build even when the day has fewer than 5 videos")
+                     help="build even when the day has fewer than 3 videos")
     day.add_argument("--montages", type=int, default=1,
                      help="also cut the next scoring levels into their own montages")
     _library_flags(day)

@@ -53,7 +53,7 @@ def _hour_spread(items: list[dict], count: int,
     return picks
 
 
-def day_picks(entries: list[dict], day: str, max_clips: int = 10, min_day_videos: int = 5,
+def day_picks(entries: list[dict], day: str, max_clips: int = 10, min_day_videos: int = 3,
               orientation: str = "any", force: bool = False,
               seed: int = 0) -> list[dict]:
     """Clips from one day, spread over its hours; refuses a thin day unless forced."""
