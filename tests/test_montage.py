@@ -1169,7 +1169,6 @@ class JobTimerTest(unittest.TestCase):
     def started(self):
         job = gui.Job()
         job.state, job.job_started = "running", 100.0
-        job._base = (100.0, 0)
         return job
 
     def test_the_scan_reports_progress_and_a_time_left(self):
@@ -1208,6 +1207,7 @@ class JobTimerTest(unittest.TestCase):
     def test_a_finished_job_reports_how_long_it_took(self):
         job = self.started()
         job.job_started = time.time() - 5
+        self.assertAlmostEqual(job.snapshot()["elapsed"], 5, delta=1)
         self.assertIsNone(job.snapshot()["took"])
         job._publish([], [], 0, 0, "done")
         self.assertAlmostEqual(job.snapshot()["took"], 5, delta=1)

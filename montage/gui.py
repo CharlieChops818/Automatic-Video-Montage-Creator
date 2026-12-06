@@ -338,11 +338,10 @@ class Job:
         self.job_started: float | None = None
         self.finished: float | None = None
         self.phase = ""            # "scanning" or "rendering"
-        self.progress: tuple[int, int] | None = None
+        self.done = self.total = 0  # counts in the current phase
         self.eta: float | None = None  # seconds left in this phase, all montages included
         self.round = (0, 0)        # (this montage, of) while rendering
-        self._base = (0.0, 0)      # (time, done) when the current phase was first seen
-        self._last = 0             # highest count seen in this phase
+        self._base = (0.0, 0)      # (time, count) when the current phase was first seen
 
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
@@ -352,8 +351,8 @@ class Job:
             self.report = self.error = self.output = None
             self.outputs = []
             self.job_started, self.finished = time.time(), None
-            self.phase, self.progress, self.eta, self.round = "", None, None, (0, 0)
-            self._base, self._last = (self.job_started, 0), 0
+            self.phase, self.done, self.total = "", 0, 0
+            self.eta, self.round = None, (0, 0)
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def _work(self, jobs: list[dict], music: str | None) -> None:
@@ -433,23 +432,21 @@ class Job:
         marker = ROUND.search(line)
         if marker:
             self.round = (int(marker.group(1)), int(marker.group(2)))
-        counted = SCANNED.search(line)
-        if counted:
-            phase, done, total = "scanning", int(counted.group(1)), int(counted.group(2))
-        else:
-            counted = RENDERED.search(line)
-            if not counted:
-                return
-            phase, done, total = "rendering", int(counted.group(1)), int(counted.group(2))
-        if phase != self.phase or done <= self._last:  # a new phase, or the next montage
-            self.phase, self._base, self.eta = phase, (now, done), None
-        self._last, self.progress = done, (done, total)
-        waited, gained = now - self._base[0], done - self._base[1]
-        if done < total and waited >= 2.0 and gained >= 1:
-            left = (total - done) * waited / gained
+        counted, phase = SCANNED.search(line), "scanning"
+        if not counted:
+            counted, phase = RENDERED.search(line), "rendering"
+        if not counted:
+            return
+        step, total = int(counted.group(1)), int(counted.group(2))
+        if phase != self.phase or step <= self.done:  # a new phase, or the next montage
+            self.phase, self._base = phase, (now, step)
+        self.done, self.total = step, total
+        waited, gained = now - self._base[0], step - self._base[1]
+        if step < total and waited >= 2.0 and gained >= 1:
+            left = (total - step) * waited / gained
             if phase == "rendering":  # every montage re-renders, so count the ones left
                 left *= max(1, self.round[1] - self.round[0] + 1)
-            self.eta = min(left, 24 * 3600.0)
+            self.eta = left
         else:
             self.eta = None  # the scan just finished: the render's cost is not known yet
 
@@ -458,15 +455,15 @@ class Job:
             outputs = [f"/output/{name}?v={int((VIDEO_DIR / name).stat().st_mtime)}"
                        for name in self.outputs if (VIDEO_DIR / name).exists()]
             progress = None
-            if self.progress:
-                progress = {"phase": self.phase, "done": self.progress[0],
-                            "total": self.progress[1],
+            if self.total:
+                progress = {"phase": self.phase, "done": self.done, "total": self.total,
                             "eta": None if self.eta is None else round(self.eta)}
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
                     "outputs": outputs, "missing": [b for b in BINARIES if not have(b)],
-                    "started": STARTED, "stale": stale_code(),
-                    "job_started": self.job_started, "progress": progress,
+                    "started": STARTED, "stale": stale_code(), "progress": progress,
+                    "elapsed": (round(time.time() - self.job_started)
+                                if self.job_started else None),
                     "took": (round(self.finished - self.job_started)
                              if self.finished and self.job_started else None)}
 
@@ -602,11 +599,11 @@ const clock = (seconds) => {
   return (h ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 };
 
-// "1:12 \u00b7 scanning 34/96 \u00b7 ~2:40 left": the clock comes from the job's start time, so it
-// keeps counting between polls; the estimate only appears once the pipeline has a rate.
+// "1:12 \u00b7 scanning 34/96 \u00b7 ~2:40 left": the status carries the elapsed seconds, so this
+// is formatting only; the estimate appears once the pipeline has a rate.
 function timerText(data) {
   const bits = [];
-  if (data.job_started) bits.push(clock(Date.now() / 1000 - data.job_started));
+  if (data.elapsed != null) bits.push(clock(data.elapsed));
   const p = data.progress;
   if (p) bits.push(p.phase + " " + p.done + "/" + p.total);
   if (p && p.eta) bits.push("~" + clock(p.eta) + " left");
@@ -778,10 +775,11 @@ function renderStatus(data) {
   const running = data.state === "running";
   const busy = running || data.state === "stopping";
   $("stop").disabled = !running;
-  $("timer").textContent = "";  // only the branches below set it, so the two never disagree
+  // one expression, so a finished build's "took" is never left beside a running state
+  $("timer").textContent = busy ? timerText(data)
+    : (data.took ? "took " + clock(data.took) : "");
   if (busy) {
     $("run").disabled = true;
-    $("timer").textContent = timerText(data);
     setState(data.state === "stopping" ? "stopping\\u2026" : "working\\u2026");
     timer = setTimeout(poll, 800);
     return;
@@ -798,7 +796,6 @@ function renderStatus(data) {
     const parts = r.parts || [];
     const made = r.montages || 1, asked = r.requested || made;
     setState(data.state === "done" ? "done" : "stopped");
-    $("timer").textContent = data.took ? "took " + clock(data.took) : "";
     $("result").style.display = "";
     $("rsummary").textContent = (asked > made ? made + " of " + asked + " montages (footage used up)"
       : made + " montage" + (made > 1 ? "s" : "")) +

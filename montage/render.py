@@ -99,7 +99,9 @@ def render(edl: dict, out: str | Path, crf: int = 20,
             with done_lock:
                 done += 1
                 step = done
-            log(f"clip {step}/{total} rendered")
+                # logged inside the lock: the GUI reads these counts for its progress and
+                # estimate, and a thread that logged after losing the lock reported 4, then 3
+                log(f"clip {step}/{total} rendered")
 
         # Each segment is its own ffmpeg process, so they can share the cores; the
         # concat below still reads the parts in clip order, so the cut is the same.
