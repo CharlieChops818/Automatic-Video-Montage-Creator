@@ -1,4 +1,4 @@
-"""Choosing files, not windows: one day's footage or a spread across a month.
+"""Choosing files, not windows: one day's footage, or a spread across one month or several.
 
 Both modes return library entries; ``agent.run()`` then decides which seconds inside those
 files make the cut, so `selection.py` and its budget keep working unchanged.

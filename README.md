@@ -30,6 +30,7 @@ montage_out/
   json/    2026-08-07_day.edl.json, windows.json                timelines and scan dumps
   logs/                                                        GUI run logs
 cache/
+  last_build.json          the GUI's last finished build, and which days a sweep built
   json/
     probes/   <key>.json     one probe manifest per file (duration, dimensions, audio)
     signals/  <key>.json     one scan per file (windows, loudness, motion, words)
@@ -88,7 +89,9 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   across the day rather than one burst.
 * **Month mode** deals 5-31 picks (`--videos`, default 8) across the month's shooting days: one
   per day before any day gets a second, the rest to the days with the most footage. `--seed`
-  makes a plan reproducible. `--target` defaults to 5s per chosen file.
+  makes a plan reproducible. `--target` defaults to 5s per chosen file. The GUI hands the same
+  planner the list of ticked months, so a recap can cross a month boundary and is named by the
+  days its picks actually came from (`2025-10_2025-11_spread.mp4`).
 * **Capture order** -- after selection, day and month builds sort the chosen seconds by when
   they were shot (the file's place in the plan, then the moment inside it) before the timeline
   is written, so the cut plays the day, or the month's days, in sequence. A hand-picked
@@ -144,8 +147,25 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 * `--dry-run` prints the plan and writes the timeline without rendering.
 
 In the browser GUI the picker gains *Choose folder...* / *Select entire folder* and an
-orientation filter, and a Dates panel lists months and days with counts, a *Day montage* button
-per day and *Spread across month*.
+orientation filter.
+
+The Dates panel scans a folder into months and days with counts. A month row is a **tick**, not a
+door: the days below are the ticked months' days together, and ticking a second month is how a
+spread or a sweep covers a boundary -- 2025-10 and 2025-11 cut as
+`2025-10_2025-11_spread.mp4`. Ticks survive a reload (the page keeps the list in `localStorage`)
+and the last one cannot be dropped, because a scan needs a month. A ticked month the scan no
+longer finds -- its folder deleted, or on a drive that is not plugged in -- keeps its row and says
+*no footage in this scan*, so a tick is only ever lost by clicking it.
+
+* *Spread across month* -- or *Spread across 2 months* -- deals the *videos* box's picks across the
+  ticked months' shooting days.
+* *Build N ready days* cuts every day of the ticked months with at least 3 videos in one press and
+  carries on past a day that throws; each day row then wears its own state -- queued, building,
+  done, failed, stopped, skipped.
+* Those marks live in `cache/last_build.json` beside the outputs, so a reload or a restart still
+  says which days a sweep built and which it did not, while a trim or a random cut leaves them
+  alone. The newest two months' marks are kept, plus the month a run itself names, so the record
+  cannot grow without limit.
 
 A finished montage has an *Edit clips...* panel: one row per cut, with a thumbnail, its source
 file and position, and a tick box. Ticking the cuts that do not fit the story and pressing
