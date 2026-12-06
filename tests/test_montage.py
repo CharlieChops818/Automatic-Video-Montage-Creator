@@ -873,6 +873,25 @@ class ScanBarTest(unittest.TestCase):
         self.assertIn("clearInterval(watch)", gui.PAGE)
 
 
+class ClassicPageTest(unittest.TestCase):
+    """The UI as it shipped stays one URL away, however the live page changes."""
+
+    def test_the_snapshot_is_the_page_from_before_the_redesign(self):
+        page = gui.classic_page()
+        self.assertIn('id="alldays"', page)  # the dates panel as it shipped
+        self.assertIn("function barText", page)  # the bar beside the timer
+
+    def test_classic_is_reached_by_path_or_query(self):
+        self.assertTrue(gui.classic_requested("/classic"))
+        self.assertTrue(gui.classic_requested("/classic/"))
+        self.assertTrue(gui.classic_requested("/", "ui=classic"))
+        self.assertFalse(gui.classic_requested("/", ""))
+        self.assertFalse(gui.classic_requested("/api/status"))
+
+    def test_the_live_page_offers_the_classic_one(self):
+        self.assertIn('href="/classic"', gui.PAGE)
+
+
 class RandomTest(unittest.TestCase):
     """A random montage: ten files that are already scanned, six seconds from each."""
 

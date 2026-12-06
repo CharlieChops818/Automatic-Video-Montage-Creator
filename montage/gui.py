@@ -47,6 +47,27 @@ def stale_code(since: float = STARTED, folder: Path = PACKAGE) -> list[str]:
     return sorted(changed)
 
 
+def classic_page() -> str:
+    """The UI as it was before the redesign, frozen in ``classic.html`` beside this module.
+
+    ``/classic`` keeps serving it however much ``PAGE`` changes, so the familiar screen stays
+    one URL away; that holds as long as the endpoints it calls keep working.
+    """
+    try:
+        return (PACKAGE / "classic.html").read_text(encoding="utf-8")
+    except OSError:  # a snapshot is meant to travel with the package, not to be fatal
+        log("classic UI snapshot missing: classic.html")
+        return PAGE
+
+
+def classic_requested(path: str, query: str = "") -> bool:
+    """Whether a request wants the frozen UI: ``/classic``, or ``/?ui=classic``."""
+    path = path.rstrip("/")
+    if path == "/classic":
+        return True
+    return path == "" and "classic" in parse_qs(query).get("ui", [])
+
+
 def _num(value, default: float, lo: float, hi: float) -> float:
     try:
         number = float(value)
@@ -758,7 +779,10 @@ PAGE = """<!doctype html>
     #dateacts { order:-1; }
   }
 </style></head><body>
-<h1>Montage</h1>
+<div class="row" style="justify-content:space-between;align-items:baseline">
+  <h1 style="margin:0">Montage</h1>
+  <a href="/classic" class="muted" title="the page as it was before the redesign">classic UI</a>
+</div>
 <div id="stale" class="warn" style="display:none"></div>
 <div class="muted">Pick one or more folders, tick the videos, build. Only video files are listed.</div>
 
@@ -1412,6 +1436,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         url = urlparse(self.path)
         try:
+            if classic_requested(url.path, url.query):
+                return self._body(classic_page().encode(), "text/html; charset=utf-8")
             if url.path == "/":
                 return self._body(PAGE.encode(), "text/html; charset=utf-8")
             if url.path in ("/api/list", "/api/library") and not JOB.busy():

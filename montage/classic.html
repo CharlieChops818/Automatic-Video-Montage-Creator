@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Montage</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --line:#8884; --accent:#2563eb; }
+  body { font:14px/1.5 system-ui,-apple-system,sans-serif; margin:0; padding:22px; max-width:1000px; }
+  h1 { font-size:19px; margin:0 0 2px; }
+  .muted { opacity:.65; font-size:13px; }
+  #timer { font-variant-numeric: tabular-nums; }
+  #bar { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  input[type=text], input[type=number], select { padding:6px 8px; border:1px solid var(--line);
+    border-radius:6px; font:inherit; background:transparent; color:inherit; }
+  button { padding:6px 11px; border:1px solid var(--line); border-radius:6px; background:transparent;
+    color:inherit; font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .panel { border:1px solid var(--line); border-radius:10px; padding:12px; margin-top:14px; }
+  .list { max-height:210px; overflow:auto; margin-top:8px; }
+  .list label { display:flex; gap:8px; align-items:center; padding:2px 0; }
+  .dir { cursor:pointer; color:var(--accent); padding:1px 0; }
+  pre { background:#8881; padding:10px; border-radius:8px; max-height:200px; overflow:auto;
+    font-size:12px; margin:8px 0 0; white-space:pre-wrap; }
+  video { width:100%; max-height:420px; background:#000; border-radius:8px; margin-top:10px; }
+  .montage { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+  .mtitle { font-weight:600; }
+  .warn { background:#b91c1c; color:#fff; border-radius:8px; padding:8px 10px; margin:8px 0;
+    font-size:13px; }
+  #sel { max-height:190px; overflow-y:auto; }
+  #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:1px 0; }
+  .editor { margin-top:10px; }
+  .cliplist { max-height:330px; overflow:auto; margin:8px 0; }
+  .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto;
+    gap:8px; align-items:center; padding:3px 0; cursor:pointer; }
+  .cliprow img { width:96px; height:54px; object-fit:cover; border-radius:4px; background:#8882; }
+  .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* the month's days, with its Spread button beside them instead of below */
+  .dates { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px;
+    align-items:start; }
+  #dateacts { display:flex; flex-direction:column; gap:8px; align-items:stretch; }
+  @media (max-width:620px) {  /* a narrow window: the buttons above the days, never below */
+    .dates { grid-template-columns:minmax(0,1fr); }
+    #dateacts { order:-1; }
+  }
+</style></head><body>
+<h1>Montage</h1>
+<div id="stale" class="warn" style="display:none"></div>
+<div class="muted">Pick one or more folders, tick the videos, build. Only video files are listed.</div>
+
+<div class="panel">
+  <div class="row">
+    <input id="path" type="text" style="flex:1;min-width:300px" placeholder="folder path">
+    <button onclick="up()">Up</button>
+    <button onclick="scan()">Scan</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button onclick="browse()">Choose videos&hellip;</button>
+    <button onclick="chooseFolder()">Choose folder&hellip;</button>
+    <button onclick="selectFolder()">Select entire folder</button>
+    <label class="muted"><input id="deep" type="checkbox" checked onchange="scan()"> include subfolders</label>
+    <span id="scaninfo" class="muted"></span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <span class="muted">orientation</span>
+    <button id="oany" class="on" onclick="setOrient('any')">any</button>
+    <button id="ov" onclick="setOrient('vertical')">vertical</button>
+    <button id="oh" onclick="setOrient('horizontal')">horizontal</button>
+    <span id="orientationinfo" class="muted"></span>
+  </div>
+  <div id="dirs" class="list"></div>
+  <div id="filelist" class="list"></div>
+  <div class="row" style="margin-top:10px">
+    <button onclick="addAll()">Add all shown</button>
+    <button onclick="clearSel()">Clear</button>
+    <span id="selinfo" class="muted"></span>
+  </div>
+  <div id="sel" class="list"></div>
+</div>
+
+<div class="panel">
+  <div class="row">
+    <input id="libroot" type="text" style="flex:1;min-width:300px" placeholder="folders to scan for dates (semicolon separated)">
+    <button onclick="scanLibrary()">Scan library</button>
+  </div>
+  <div class="muted" style="margin-top:6px">Days marked day-ready can be cut on their own. Spread picks 5-31 files across the month.</div>
+  <div id="months" class="list"></div>
+  <div class="dates">
+    <div id="days" class="list"></div>
+    <div id="dateacts">
+      <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
+      <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day this month marks day-ready">Build all ready days</button>
+    </div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <label><input id="maxclips" type="number" value="10" min="1" max="40" style="width:56px"> clips/day</label>
+    <label><input id="videos" type="number" value="8" min="5" max="31" style="width:56px"> videos/month</label>
+    <label class="muted"><input id="split" type="checkbox"> split vertical / horizontal</label>
+    <span id="planinfo" class="muted"></span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="row">
+    <label><input id="target" type="number" value="45" min="2" step="1" style="width:76px"> seconds</label>
+    <label><input id="persource" type="number" value="2" min="1" max="10" style="width:56px"> per file</label>
+    <label><input id="mindur" type="number" value="2" min="0.5" step="0.5" style="width:66px"> clip min</label>
+    <label><input id="maxdur" type="number" value="8" min="1" step="0.5" style="width:66px"> clip max</label>
+    <label><input id="montages" type="number" value="2" min="1" max="6" style="width:48px"> montages</label>
+    <label class="muted" title="Whisper word timestamps: speech density in the score, and cuts snap to words (slow the first time, then cached per clip)"><input id="asr" type="checkbox"> speech</label>
+    <label class="muted" title="laughter and applause from the audio track (slow the first time, then cached per clip)"><input id="laugh" type="checkbox"> laughter</label>
+    <select id="orient">
+      <option value="1920x1080:pad">landscape 16:9</option>
+      <option value="1080x1920:fill">vertical 9:16</option>
+      <option value="1080x1080:fill">square 1:1</option>
+    </select>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <input id="music" type="text" style="flex:1;min-width:260px" placeholder="music file (optional)">
+  </div>
+  <div class="row" style="margin-top:12px">
+    <button id="run" class="primary" onclick="start()">Build montage</button>
+    <button onclick="randomBuild()" title="10 random videos that already have signals scanned: 6 seconds from each, 60 seconds in all">Random montage</button>
+    <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
+    <span id="state" class="muted">ready</span>
+    <span id="timer" class="muted"></span>
+    <span id="bar" class="muted"></span>
+  </div>
+  <pre id="log"></pre>
+</div>
+
+<div class="panel" id="result" style="display:none">
+  <strong id="rsummary"></strong>
+  <div id="players"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const sel = new Map();
+let cur = { path: "", parent: "", dirs: [], videos: [], deep: true };
+let orient = "any";
+let lib = { root: "", month: null, months: [], days: [], total: 0 };
+const mb = (n) => (n / 1048576).toFixed(1) + " MB";
+const setState = (t) => { $("state").textContent = t; };
+// m:ss (or h:mm:ss), for the run timer and the estimate beside it
+const clock = (seconds) => {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return (h ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
+};
+
+// "0:42 · montage 2 of 3 · rendering 3/8 · ~4:10 left": the status carries the
+// elapsed seconds, so this is formatting only; the estimate appears once the pipeline has
+// a rate, and belongs beside the montage it counts the rest of.
+// The bar the CLI draws on a terminal, from the counts the status already carries.
+function barText(p) {
+  const width = 24, total = p.total || 0;
+  if (!total) return "";
+  const done = Math.max(0, Math.min(p.done || 0, total));
+  const filled = Math.round(width * done / total);
+  return "[" + "#".repeat(filled) + "-".repeat(width - filled) + "] " + done + "/" +
+    total + " (" + Math.floor(100 * done / total) + "%)";
+}
+
+function timerText(data) {
+  const bits = [];
+  if (data.elapsed != null) bits.push(clock(data.elapsed));
+  const p = data.progress;
+  if (data.montage) bits.push("montage " + data.montage + " of " + data.montages);
+  if (p) bits.push(p.phase + " " + p.done + "/" + p.total);
+  if (p && p.eta) bits.push("~" + clock(p.eta) + " left");
+  return bits.join(" · ");
+}
+
+async function scan(target) {
+  const path = target ?? $("path").value;
+  const deep = $("deep").checked ? "1" : "0";
+  const res = await fetch("/api/list?path=" + encodeURIComponent(path) + "&deep=" + deep + "&orientation=" + encodeURIComponent(orient));
+  const data = await res.json();
+  if (!res.ok) { $("scaninfo").textContent = data.error || "scan failed"; return; }
+  cur = data;
+  $("path").value = data.path;
+  saveInputs();
+  $("scaninfo").textContent = data.videos.length + " video file(s)";
+  $("orientationinfo").textContent = data.counts ? data.counts.vertical + " vertical | " + data.counts.horizontal + " horizontal | " + data.counts.unknown + " unknown" : "";
+  const dirsEl = $("dirs");
+  dirsEl.textContent = "";
+  if (!data.dirs.length) {
+    const none = document.createElement("div");
+    none.className = "muted"; none.textContent = "no subfolders";
+    dirsEl.append(none);
+  }
+  data.dirs.slice(0, 500).forEach((name) => {
+    const d = document.createElement("div");
+    d.className = "dir";
+    d.textContent = "\u{1F4C1} " + name;
+    d.onclick = () => scan(data.path + "/" + name);
+    dirsEl.append(d);
+  });
+  renderVideos();
+}
+
+function renderVideos() {
+  const el = $("filelist");
+  el.textContent = "";
+  if (!cur.videos.length) {
+    const none = document.createElement("div");
+    none.className = "muted"; none.textContent = "no video files here";
+    el.append(none); return;
+  }
+  cur.videos.forEach((v) => {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = sel.has(v.path);
+    box.onchange = () => {
+      if (box.checked) sel.set(v.path, v.rel); else sel.delete(v.path);
+      renderSel();
+    };
+    const name = document.createElement("span");
+    name.textContent = cur.deep ? v.rel : v.name;
+    const size = document.createElement("span");
+    size.className = "muted";
+    size.textContent = mb(v.size) + (v.excluded ? " (" + v.excluded + ")" : "");
+    label.append(box, name, size);
+    el.append(label);
+  });
+}
+
+function renderSel() {
+  const el = $("sel");
+  el.textContent = "";
+  $("selinfo").textContent = sel.size ? sel.size + " selected" : "nothing selected yet";
+  sel.forEach((rel, path) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    const name = document.createElement("span");
+    name.textContent = rel; name.title = path;
+    const x = document.createElement("button");
+    x.textContent = "\u2715"; x.title = "remove";
+    x.onclick = () => { sel.delete(path); renderSel(); renderVideos(); };
+    row.append(name, x);
+    el.append(row);
+  });
+}
+
+function addAll() {
+  cur.videos.forEach((v) => { if (!v.excluded) sel.set(v.path, v.rel); });
+  renderSel(); renderVideos();
+}
+function clearSel() { sel.clear(); renderSel(); renderVideos(); }
+function up() { if (cur.parent) scan(cur.parent); }
+
+async function browse() {
+  setState("opening dialog…");
+  try {
+    const res = await fetch("/api/browse");
+    const data = await res.json();
+    if (!res.ok) { setState("error: " + data.error); return; }
+    data.paths.forEach((p) => sel.set(p, p.split(/[\/]/).pop()));
+    renderSel(); renderVideos();
+    setState("ready");
+  } catch (err) { setState("error: " + err.message); }
+}
+
+// One POST that returns the server's JSON or throws a message worth showing.
+async function post(url, payload) {
+  const res = await fetch(url, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  return data;
+}
+
+// Start one build and keep the pane polling it; a refused request says why.
+async function runBuild(payload) {
+  $("run").disabled = true;
+  setState("starting\u2026");
+  try {
+    await post("/api/run", payload);
+  } catch (err) {
+    $("run").disabled = false;
+    setState("error: " + err.message);
+    return;
+  }
+  poll();
+}
+
+// The output size every Build button asks for: the orientation box decides it.
+function outputSize() {
+  const [size, fit] = $("orient").value.split(":");
+  const [width, height] = size.split("x").map(Number);
+  return { width, height, fit };
+}
+
+async function start() {
+  if (!sel.size) { setState("select at least one video first"); return; }
+  const payload = {
+    sources: [...sel.keys()],
+    target: Number($("target").value), per_source: Number($("persource").value),
+    min_dur: Number($("mindur").value), max_dur: Number($("maxdur").value),
+    ...outputSize(), music: $("music").value.trim(),
+    montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
+  };
+  runBuild(payload);
+}
+
+async function stopBuild() {
+  $("stop").disabled = true;
+  setState("stopping...");
+  try { await fetch("/api/stop", { method: "POST" }); }
+  catch (err) { setState("error: " + err.message); }
+}
+
+// Warn when the code on disk is newer than the code this server imported at startup.
+function showStale(data) {
+  const box = $("stale");
+  const changed = data.stale || [];
+  if (!changed.length) { box.style.display = "none"; return; }
+  const since = data.started ? new Date(data.started * 1000).toLocaleTimeString() : "startup";
+  box.style.display = "";
+  box.textContent = "Running older code: " + changed.join(", ") + " changed after this server " +
+    "started (" + since + "), so builds still use the old pipeline. Stop it with Ctrl+C and run " +
+    "python -m montage gui again.";
+}
+
+let timer = null;
+async function poll() {
+  clearTimeout(timer);
+  try {  // a dropped status call must never freeze the pane: keep the log, retry
+    renderStatus(await (await fetch("/api/status")).json());
+  } catch (err) {
+    setState("output window not updating (" + err.message + "), retrying...");
+    timer = setTimeout(poll, 1500);
+  }
+}
+
+function renderStatus(data) {
+  showStale(data);
+  $("log").textContent = data.lines.join("\n");
+  $("log").scrollTop = $("log").scrollHeight;
+  const running = data.state === "running";
+  const busy = running || data.state === "stopping";
+  $("stop").disabled = !running;
+  // one expression, so a finished build's "took" is never left beside a running state
+  $("timer").textContent = busy ? timerText(data)
+    : (data.took ? "took " + clock(data.took) : "");
+  $("bar").textContent = busy && data.progress ? barText(data.progress) : "";
+  if (busy) {
+    $("run").disabled = true;
+    setState(data.state === "stopping" ? "stopping\u2026" : "working\u2026");
+    timer = setTimeout(poll, 800);
+    return;
+  }
+  $("run").disabled = $("run").dataset.blocked === "1";
+  if (data.state === "error") { $("result").style.display = "none"; setState("error: " + data.error); return; }
+  if (data.state === "stopped" && !data.output) {
+    $("result").style.display = "none";
+    setState("stopped");
+    return;
+  }
+  if ((data.state === "done" || data.state === "stopped") && data.output) {
+    const r = data.report || {};
+    const parts = r.parts || [];
+    const made = r.montages || 1, asked = r.requested || made;
+    setState(data.state === "done" ? "done" : "stopped");
+    $("result").style.display = "";
+    $("rsummary").textContent = (asked > made ? made + " of " + asked + " montages (footage used up)"
+      : made + " montage" + (made > 1 ? "s" : "")) +
+      " \u00b7 " + (r.clips || 0) + " clips \u00b7 " + (r.duration || 0) + "s of video";
+    const box = $("players");
+    box.textContent = "";
+    (data.outputs || []).forEach((url, i) => {
+      const part = parts[i] || {};
+      const name = decodeURIComponent(url.split("/").pop().split("?")[0]);
+      const card = document.createElement("div");
+      card.className = "montage";
+      const head = document.createElement("div");
+      head.className = "mtitle";
+      head.textContent = "montage " + (part.montage || i + 1) +
+        (part.of > 1 ? " of " + part.of : "") + " \u00b7 " + name;
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = [(part.clips ? part.clips + " clip" + (part.clips > 1 ? "s" : "") : ""),
+        (part.duration ? part.duration.toFixed(1) + "s" : ""), (part.label || "")]
+        .filter(Boolean).join(" \u00b7 ");
+      const v = document.createElement("video");
+      v.controls = true; v.preload = "metadata"; v.src = url;
+      const a = document.createElement("a");
+      a.href = url; a.download = ""; a.textContent = "download " + name;
+      card.append(head, meta, v, a);
+      const edit = document.createElement("button");
+      edit.textContent = "Edit clips…";
+      edit.title = "drop clips that do not fit and render a new file";
+      edit.style.marginTop = "8px";
+      edit.onclick = () => toggleEditor(part.edl || "", card);
+      card.append(edit);
+      box.append(card);
+    });
+  } else { setState("ready"); }
+}
+
+// A finished montage's clips: tick what does not fit, rebuild as a new file.
+async function toggleEditor(edl, card) {
+  const open = card.querySelector(".editor");
+  if (open) { open.hidden = !open.hidden; return; }
+  if (!edl) { setState("this montage has no timeline to edit"); return; }
+  const box = document.createElement("div");
+  box.className = "editor";
+  box.textContent = "loading clips…";
+  card.append(box);
+  let data;
+  try {
+    const res = await fetch("/api/clips?edl=" + encodeURIComponent(edl));
+    data = await res.json();
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  } catch (err) {
+    box.textContent = "could not read the timeline: " + err.message;
+    return;
+  }
+  box.textContent = "";
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.textContent = "Tick the clips that do not fit the story, then rebuild. " +
+    "The new montage is written as a new file; the original stays.";
+  const list = document.createElement("div");
+  list.className = "cliplist";
+  const foot = document.createElement("div");
+  foot.className = "row";
+  const count = document.createElement("span");
+  count.className = "muted";
+  const rebuild = document.createElement("button");
+  rebuild.className = "primary";
+  rebuild.textContent = "Rebuild without ticked clips";
+  const drops = new Set();
+  const sync = () => {
+    count.textContent = drops.size
+      ? drops.size + " of " + data.clips.length + " clip(s) ticked"
+      : "nothing ticked yet";
+    rebuild.disabled = !drops.size;
+  };
+  data.clips.forEach((clip) => {
+    const row = document.createElement("label");
+    row.className = "cliprow";
+    const tick = document.createElement("input");
+    tick.type = "checkbox";
+    tick.onchange = () => {
+      if (tick.checked) drops.add(clip.id); else drops.delete(clip.id);
+      sync();
+    };
+    const img = document.createElement("img");
+    img.src = clip.thumb; img.alt = ""; img.loading = "lazy";
+    const pos = document.createElement("span");
+    pos.textContent = "#" + clip.index;
+    const nm = document.createElement("span");
+    nm.className = "cname"; nm.textContent = clip.name; nm.title = clip.name;
+    const when = document.createElement("span");
+    when.className = "muted";
+    when.textContent = clock(clip.in) + " · " + clip.dur.toFixed(1) + "s";
+    row.append(tick, img, pos, nm, when);
+    list.append(row);
+  });
+  rebuild.onclick = async () => {
+    rebuild.disabled = true;
+    setState("starting the new cut…");
+    try {
+      await post("/api/trim", { edl: data.edl, drop: [...drops] });
+      $("run").disabled = true;
+      poll();
+    } catch (err) {
+      setState("error: " + err.message);
+      rebuild.disabled = false;
+    }
+  };
+  sync();
+  foot.append(count, rebuild);
+  box.append(head, list, foot);
+}
+
+async function checkEnv() {
+  const data = await (await fetch("/api/status")).json();
+  showStale(data);
+  if (data.missing && data.missing.length) {
+    $("run").dataset.blocked = "1";
+    $("run").disabled = true;
+    setState("cannot build: " + data.missing.join(" + ") + " not on PATH");
+  }
+}
+
+function applyOrient(value) {
+  orient = value;
+  $("oany").classList.toggle("on", value === "any");
+  $("ov").classList.toggle("on", value === "vertical");
+  $("oh").classList.toggle("on", value === "horizontal");
+}
+
+function setOrient(value) {
+  applyOrient(value);
+  if (value === "vertical") $("orient").value = "1080x1920:fill";
+  if (value === "horizontal") $("orient").value = "1920x1080:pad";
+  saveInputs();
+  scan();
+}
+
+// The settings survive a refresh: every field is written back to localStorage.
+const SAVED = "montage.inputs";
+const FIELDS = ["path", "libroot", "deep", "maxclips", "videos", "split",
+                "target", "persource", "mindur", "maxdur", "montages", "asr", "laugh",
+                "orient", "music"];
+
+function saveInputs() {
+  const out = { orientation: orient };  // not "orient": that id is the size preset
+  FIELDS.forEach((id) => {
+    const el = $(id);
+    if (el) out[id] = el.type === "checkbox" ? el.checked : el.value;
+  });
+  try { localStorage.setItem(SAVED, JSON.stringify(out)); } catch (err) { /* no storage */ }
+}
+
+function loadInputs() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(SAVED) || "null"); } catch (err) { saved = null; }
+  if (!saved) return;
+  FIELDS.forEach((id) => {
+    const el = $(id);
+    if (!el || !(id in saved)) return;
+    if (el.type === "checkbox") el.checked = !!saved[id]; else el.value = saved[id];
+  });
+  if (saved.orientation) applyOrient(saved.orientation);
+}
+
+async function pickFolders() {
+  setState("opening folder dialog...");
+  try {
+    const res = await fetch("/api/browse-folder");
+    const data = await res.json();
+    if (!res.ok) { setState("error: " + data.error); return []; }
+    setState("ready");
+    return data.paths || [];
+  } catch (err) { setState("error: " + err.message); return []; }
+}
+
+async function chooseFolder() {
+  const chosen = await pickFolders();
+  if (!chosen.length) return;
+  $("path").value = chosen[0];
+  $("libroot").value = chosen.join("; ");
+  await scan(chosen[0]);
+  saveInputs();
+}
+
+// Every folder picked in the dialog is listed and its videos are all ticked at once.
+async function selectFolder() {
+  const chosen = await pickFolders();
+  if (!chosen.length) return;
+  $("path").value = chosen[0];
+  $("libroot").value = chosen.join("; ");
+  let added = 0;
+  for (const folder of chosen) {
+    const res = await fetch("/api/list?path=" + encodeURIComponent(folder) +
+      "&deep=1&orientation=" + encodeURIComponent(orient));
+    const data = await res.json();
+    if (!res.ok) { $("scaninfo").textContent = data.error || "scan failed"; continue; }
+    if (folder === chosen[0]) { cur = data; renderVideos(); }
+    data.videos.forEach((v) => { if (!v.excluded) { sel.set(v.path, v.rel); added++; } });
+  }
+  renderSel();
+  $("scaninfo").textContent = added + " video file(s) from " + chosen.length +
+    " folder(s), " + sel.size + " selected";
+  saveInputs();
+}
+
+async function scanLibrary(month) {
+  const root = $("libroot").value.trim() || $("path").value.trim();
+  if (!root) { $("planinfo").textContent = "type a folder to scan"; return; }
+  $("planinfo").textContent = "scanning" + (month ? " " + month : "") + "... the first scan probes every file";
+  const url = "/api/library?path=" + encodeURIComponent(root) +
+    "&orientation=" + encodeURIComponent(orient) + (month ? "&month=" + encodeURIComponent(month) : "");
+  $("stop").disabled = false;
+  // Probing is the slow half and the reply only lands when it is done, so the bar is fed by
+  // the status polled beside the request; a build's own poll keeps the bar while it runs.
+  const watch = setInterval(async () => {
+    let data;
+    try { data = await (await fetch("/api/status")).json(); } catch (err) { return; }
+    if (data.state === "running" || data.state === "stopping") return;
+    $("timer").textContent = "";
+    $("bar").textContent = data.scan ? "scanning " + barText(data.scan) : "";
+  }, 500);
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
+    lib = data;
+    renderMonths();
+    renderDays();
+    const src = Object.entries(data.date_sources || {}).map(([k, v]) => k + " " + v).join(", ");
+    $("planinfo").textContent = data.total + " video(s) in " + data.months.length +
+      " month(s)" + (src ? " | dates from " + src : "");
+  } finally {
+    clearInterval(watch);
+    $("stop").disabled = true;
+    poll();  // the bar and timer go back to what the pipeline is (not) doing
+  }
+}
+
+function renderMonths() {
+  const el = $("months");
+  el.textContent = "";
+  if (!lib.months || !lib.months.length) {
+    const none = document.createElement("div");
+    none.className = "muted"; none.textContent = "no videos found";
+    el.append(none); return;
+  }
+  lib.months.forEach((m) => {
+    const row = document.createElement("div");
+    row.className = "dir";
+    row.textContent = (m.month === lib.month ? "[x] " : "[ ] ") + m.month + " - " + m.total +
+      " videos, " + m.days + " days, " + m.vertical + "V/" + m.horizontal + "H";
+    row.onclick = () => scanLibrary(m.month);
+    el.append(row);
+  });
+}
+
+function renderDays() {
+  const el = $("days");
+  el.textContent = "";
+  $("spread").hidden = !lib.month;  // no month scanned, nothing to spread
+  $("alldays").hidden = !lib.month;
+  if (!lib.month) return;
+  $("spread").textContent = "Spread across " + lib.month;
+  // the server marks which days are day-ready, so the page never holds the rule
+  const ready = (lib.days || []).filter((d) => d.ready).length;
+  $("alldays").textContent = ready
+    ? "Build " + ready + " ready day" + (ready === 1 ? "" : "s") : "No ready days";
+  $("alldays").disabled = !ready;
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.textContent = lib.month + " - " + lib.days.length + " day(s) with footage";
+  el.append(head);
+  lib.days.forEach((d) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    const text = document.createElement("span");
+    text.className = "muted";
+    text.textContent = d.day + " - " + d.total + " video(s), " + d.vertical + "V/" + d.horizontal +
+      "H, " + d.minutes + " min" + (d.ready ? " - day-ready" : "");
+    const btn = document.createElement("button");
+    btn.textContent = "Day montage";
+    btn.onclick = () => buildDate("day", d.day);
+    row.append(btn, text);
+    el.append(row);
+  });
+}
+
+async function buildDate(mode, day) {
+  const payload = {
+    mode, roots: [$("libroot").value.trim() || $("path").value.trim()],
+    date: day || null, month: lib.month || null,
+    orientation: orient, split: $("split").checked,
+    videos: Number($("videos").value), max_clips: Number($("maxclips").value),
+    ...outputSize(), per_source: Number($("persource").value),
+    target: Number($("target").value) || null,
+    music: $("music").value.trim(),
+    montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
+  };
+  runBuild(payload);
+}
+
+// Ten random files with scanned signals, six seconds each: one press, one new cut.
+async function randomBuild() {
+  runBuild({ mode: "random", roots: [$("libroot").value.trim() || $("path").value.trim()],
+    ...outputSize(), music: $("music").value.trim() });
+}
+
+document.addEventListener("input", saveInputs);
+document.addEventListener("change", saveInputs);
+window.addEventListener("focus", checkEnv);  // re-check stale code when you come back
+loadInputs();
+renderSel();
+checkEnv();
+scan($("path").value || "");
+poll();
+</script>
+</body></html>
