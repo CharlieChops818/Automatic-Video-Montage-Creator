@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from . import mp4
-from .util import FFPROBE, file_key, json_dir, key, load, log, run, save
+from .util import FFPROBE, bar_live, file_key, json_dir, key, load, log, run, save
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".mpg", ".mpeg"}
 CACHE_VERSION = 2  # bumped whenever a manifest field changes meaning
@@ -73,14 +73,13 @@ def probe(path: str | Path, cache: str | Path | None = None) -> dict:
     path = Path(path)
     stamp = _stamp(path)
     saved = _cached(cache, path)
-    if saved and (saved.get("size"), saved.get("mtime")) == stamp:
-        manifest = dict(saved["manifest"], path=str(path))
-        log(f"probe {path.name}: {manifest['duration']:.1f}s "
-            f"audio={manifest['has_audio']} [cached]")
-        return manifest
-    manifest = _manifest(path, stamp)
-    log(f"probe {path.name}: {manifest['duration']:.1f}s audio={manifest['has_audio']}")
-    _remember(cache, path, stamp, manifest)
+    cached = bool(saved and (saved.get("size"), saved.get("mtime")) == stamp)
+    manifest = dict(saved["manifest"], path=str(path)) if cached else _manifest(path, stamp)
+    # a file's own line is detail: the sink and a log file keep it, a live bar does not
+    log(f"probe {path.name}: {manifest['duration']:.1f}s audio={manifest['has_audio']}"
+        f"{' [cached]' if cached else ''}", echo=not bar_live())
+    if not cached:
+        _remember(cache, path, stamp, manifest)
     return manifest
 
 

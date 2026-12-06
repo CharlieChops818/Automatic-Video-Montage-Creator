@@ -83,13 +83,53 @@ def check_cancel() -> None:
 
 
 _SINK = None
+_BAR = ""  # the bar last drawn on stderr, so a log line can wipe it first
+_BAR_LOCK = threading.Lock()
 
 
-def log(*args) -> None:
+def bar_live() -> bool:
+    """Whether a bar is on screen: a per-file detail line should stay out of its way."""
+    return bool(_BAR)
+
+
+def log(*args, echo: bool = True) -> None:
+    """One progress line: stderr when ``echo``, and the GUI's pane either way."""
+    global _BAR
     line = " ".join(str(a) for a in args)
-    print("[montage]", line, file=sys.stderr, flush=True)
+    if echo:
+        with _BAR_LOCK:  # a line printed beside the bar would be written over on redraw
+            if _BAR:
+                sys.stderr.write("\r" + " " * len(_BAR) + "\r")
+                sys.stderr.flush()
+                _BAR = ""
+            print("[montage]", line, file=sys.stderr, flush=True)
     if _SINK is not None:
         _SINK(line)
+
+
+def progress(done: int, total: int, label: str = "") -> None:
+    """Draw ``[####------] 12/70 (17%) label`` over one stderr line.
+
+    Only a terminal gets a bar: piped or redirected output -- a log file, the test suite --
+    gets the per-file lines instead, which is what the count is for. Each call overwrites
+    the last bar, and any ``log`` line wipes it before printing so the two never overlap.
+    """
+    global _BAR
+    try:
+        tty = sys.stderr.isatty()
+    except (AttributeError, ValueError):  # no stderr (pythonw), or a closed one
+        tty = False
+    if not total or not tty:
+        return
+    width = 30
+    filled = int(round(width * done / total))
+    text = f"[{'#' * filled}{'-' * (width - filled)}] {done}/{total} ({100 * done // total}%)"
+    if label:  # one line, never wrapped: a wrapped bar cannot be overwritten by \r
+        text = f"{text} {label}"[:shutil.get_terminal_size((80, 24)).columns - 1]
+    with _BAR_LOCK:
+        sys.stderr.write("\r" + text)
+        sys.stderr.flush()
+        _BAR = text
 
 
 def set_log_sink(sink) -> None:

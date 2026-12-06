@@ -1,6 +1,7 @@
 """Unit and end-to-end checks for the montage pipeline."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -1537,6 +1538,63 @@ class SourceSafetyTest(unittest.TestCase):
             written = edlmod.save(edl, Path(td) / "clip.edl.json")
             self.assertEqual(written.name, "clip.edl.json")
             self.assertEqual(clip.read_bytes(), b"original")
+
+
+class ProgressBarTest(unittest.TestCase):
+    """The scan bar: one redrawn line on a terminal, a line per file anywhere else."""
+
+    class Stream:
+        def __init__(self, tty):
+            self.tty, self.written = tty, []
+
+        def write(self, text):
+            self.written.append(text)
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return self.tty
+
+    def test_a_terminal_draws_one_bar_and_a_log_line_wipes_it_first(self):
+        stream = self.Stream(tty=True)
+        with mock.patch.object(sys, "stderr", stream), mock.patch.object(util, "_BAR", ""):
+            util.progress(5, 10, "a.mp4")
+            self.assertTrue(util.bar_live())  # detail lines can step aside for it
+            bar = stream.written[-1]
+            text = bar[1:]  # the bar is written over the line, so it starts with \r
+            self.assertTrue(text.startswith("[#####"), text)  # half of 30 cells
+            self.assertIn("] 5/10 (50%) a.mp4", text)
+            util.log("next file")  # wipes the bar, then prints on its own line
+            self.assertFalse(util.bar_live())
+            out = "".join(stream.written)
+            self.assertTrue(out.endswith("\r" + " " * len(text) + "\r[montage] next file\n"), out)
+            self.assertEqual(util._BAR, "")  # nothing left to wipe
+
+    def test_a_pipe_gets_no_bar_and_keeps_the_per_file_line(self):
+        stream = self.Stream(tty=False)
+        with mock.patch.object(sys, "stderr", stream), mock.patch.object(util, "_BAR", ""):
+            util.progress(5, 10, "a.mp4")  # nothing to overwrite a pipe with
+            self.assertFalse(util.bar_live())
+            util.log("scanned 5/10: a.mp4")
+        self.assertEqual("".join(stream.written), "[montage] scanned 5/10: a.mp4\n")
+
+    def test_a_suppressed_line_still_reaches_the_gui_pane(self):
+        lines = []
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            util.set_log_sink(lines.append)
+            try:
+                util.log("scanned 1/2: a.mp4", echo=False)
+            finally:
+                util.set_log_sink(None)
+        self.assertEqual(lines, ["scanned 1/2: a.mp4"])
+
+    def test_the_bar_is_capped_at_the_terminal_width(self):
+        stream = self.Stream(tty=True)
+        with mock.patch.object(sys, "stderr", stream), mock.patch.object(util, "_BAR", ""), \
+                mock.patch.object(shutil, "get_terminal_size", lambda *_: os.terminal_size((40, 24))):
+            util.progress(7, 10, "x" * 200)
+        self.assertLessEqual(len(stream.written[-1]), 40)
 
 
 if __name__ == "__main__":

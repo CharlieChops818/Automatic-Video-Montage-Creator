@@ -10,8 +10,8 @@ from pathlib import Path
 
 from . import edl as edlmod
 from . import probe, render as rendermod, score, segment, selection, signals
-from .util import (Cancelled, cache_root, check_cancel, json_dir, key as hashkey, load,
-                   log, save)
+from .util import (Cancelled, bar_live, cache_root, check_cancel, json_dir,
+                   key as hashkey, load, log, progress, save)
 
 # Decoding is cpu-bound per file, so a few files at a time keeps every core busy without
 # thrashing; results are reassembled in file order, so the plan does not change.
@@ -187,7 +187,10 @@ def analyze(sources, cache=None, use_asr: bool = False, use_laugh: bool = False,
             done += 1
             step = done
             reused += cached
-        log(f"{'cached' if cached else 'scanned'} {step}/{total}: {path}")
+        # a terminal gets the bar; anywhere else, and always in the GUI's pane, a line
+        progress(step, total, path.name)
+        log(f"{'cached' if cached else 'scanned'} {step}/{total}: {path}",
+            echo=not bar_live())
         return wins, file_words
 
     with ThreadPoolExecutor(max_workers=count) as pool:
