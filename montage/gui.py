@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import webbrowser
@@ -22,6 +23,13 @@ MAX_LIST = 2000
 MAX_DIRS = 4000
 MAX_DEPTH = 6
 CHUNK = 256 * 1024  # a player wants a few kilobytes of a 46 MB montage, never the file
+
+# The pipeline's own log lines carry the counts the page needs for a progress bar and an
+# estimate: one entry per file while it is scanned or read from the cache, one per clip
+# while it renders, and the round marker that says which montage is being cut.
+SCANNED = re.compile(r"(?:scanned|cached) (\d+)/(\d+):")
+RENDERED = re.compile(r"clip (\d+)/(\d+) rendered")
+ROUND = re.compile(r"\[montage (\d+)/(\d+)\]")
 
 
 def stale_code(since: float = STARTED, folder: Path = PACKAGE) -> list[str]:
@@ -326,6 +334,15 @@ class Job:
         self.error: str | None = None
         self.output: str | None = None
         self.outputs: list[str] = []
+        # timer and progress: set by start(), fed by the log lines in append()
+        self.job_started: float | None = None
+        self.finished: float | None = None
+        self.phase = ""            # "scanning" or "rendering"
+        self.progress: tuple[int, int] | None = None
+        self.eta: float | None = None  # seconds left in this phase, all montages included
+        self.round = (0, 0)        # (this montage, of) while rendering
+        self._base = (0.0, 0)      # (time, done) when the current phase was first seen
+        self._last = 0             # highest count seen in this phase
 
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
@@ -334,6 +351,9 @@ class Job:
             self.state, self.lines = "running", []
             self.report = self.error = self.output = None
             self.outputs = []
+            self.job_started, self.finished = time.time(), None
+            self.phase, self.progress, self.eta, self.round = "", None, None, (0, 0)
+            self._base, self._last = (self.job_started, 0), 0
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def _work(self, jobs: list[dict], music: str | None) -> None:
@@ -387,6 +407,7 @@ class Job:
             }
             self.outputs = names
             self.output = names[0] if names else None
+            self.finished = time.time()
             self.state = state
 
     def busy(self) -> bool:
@@ -402,18 +423,52 @@ class Job:
             self.state = "stopping"
         return True
 
-    def append(self, line: str) -> None:
+    def append(self, line: str, now: float | None = None) -> None:
         with self.lock:
             self.lines.append(line)
+            self._track(line, time.time() if now is None else now)
+
+    def _track(self, line: str, now: float) -> None:
+        """Turn a log line into progress and an estimate for the page. Caller holds the lock."""
+        marker = ROUND.search(line)
+        if marker:
+            self.round = (int(marker.group(1)), int(marker.group(2)))
+        counted = SCANNED.search(line)
+        if counted:
+            phase, done, total = "scanning", int(counted.group(1)), int(counted.group(2))
+        else:
+            counted = RENDERED.search(line)
+            if not counted:
+                return
+            phase, done, total = "rendering", int(counted.group(1)), int(counted.group(2))
+        if phase != self.phase or done <= self._last:  # a new phase, or the next montage
+            self.phase, self._base, self.eta = phase, (now, done), None
+        self._last, self.progress = done, (done, total)
+        waited, gained = now - self._base[0], done - self._base[1]
+        if done < total and waited >= 2.0 and gained >= 1:
+            left = (total - done) * waited / gained
+            if phase == "rendering":  # every montage re-renders, so count the ones left
+                left *= max(1, self.round[1] - self.round[0] + 1)
+            self.eta = min(left, 24 * 3600.0)
+        else:
+            self.eta = None  # the scan just finished: the render's cost is not known yet
 
     def snapshot(self) -> dict:
         with self.lock:
             outputs = [f"/output/{name}?v={int((VIDEO_DIR / name).stat().st_mtime)}"
                        for name in self.outputs if (VIDEO_DIR / name).exists()]
+            progress = None
+            if self.progress:
+                progress = {"phase": self.phase, "done": self.progress[0],
+                            "total": self.progress[1],
+                            "eta": None if self.eta is None else round(self.eta)}
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
                     "outputs": outputs, "missing": [b for b in BINARIES if not have(b)],
-                    "started": STARTED, "stale": stale_code()}
+                    "started": STARTED, "stale": stale_code(),
+                    "job_started": self.job_started, "progress": progress,
+                    "took": (round(self.finished - self.job_started)
+                             if self.finished and self.job_started else None)}
 
 
 JOB = Job()
@@ -426,6 +481,7 @@ PAGE = """<!doctype html>
   body { font:14px/1.5 system-ui,-apple-system,sans-serif; margin:0; padding:22px; max-width:1000px; }
   h1 { font-size:19px; margin:0 0 2px; }
   .muted { opacity:.65; font-size:13px; }
+  #timer { font-variant-numeric: tabular-nums; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   input[type=text], input[type=number], select { padding:6px 8px; border:1px solid var(--line);
     border-radius:6px; font:inherit; background:transparent; color:inherit; }
@@ -520,6 +576,7 @@ PAGE = """<!doctype html>
     <button id="run" class="primary" onclick="start()">Build montage</button>
     <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
     <span id="state" class="muted">ready</span>
+    <span id="timer" class="muted"></span>
   </div>
   <pre id="log"></pre>
 </div>
@@ -537,6 +594,24 @@ let orient = "any";
 let lib = { root: "", month: null, months: [], days: [], total: 0 };
 const mb = (n) => (n / 1048576).toFixed(1) + " MB";
 const setState = (t) => { $("state").textContent = t; };
+// m:ss (or h:mm:ss), for the run timer and the estimate beside it
+const clock = (seconds) => {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return (h ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
+};
+
+// "1:12 \u00b7 scanning 34/96 \u00b7 ~2:40 left": the clock comes from the job's start time, so it
+// keeps counting between polls; the estimate only appears once the pipeline has a rate.
+function timerText(data) {
+  const bits = [];
+  if (data.job_started) bits.push(clock(Date.now() / 1000 - data.job_started));
+  const p = data.progress;
+  if (p) bits.push(p.phase + " " + p.done + "/" + p.total);
+  if (p && p.eta) bits.push("~" + clock(p.eta) + " left");
+  return bits.join(" \u00b7 ");
+}
 
 async function scan(target) {
   const path = target ?? $("path").value;
@@ -703,8 +778,10 @@ function renderStatus(data) {
   const running = data.state === "running";
   const busy = running || data.state === "stopping";
   $("stop").disabled = !running;
+  $("timer").textContent = "";  // only the branches below set it, so the two never disagree
   if (busy) {
     $("run").disabled = true;
+    $("timer").textContent = timerText(data);
     setState(data.state === "stopping" ? "stopping\\u2026" : "working\\u2026");
     timer = setTimeout(poll, 800);
     return;
@@ -721,6 +798,7 @@ function renderStatus(data) {
     const parts = r.parts || [];
     const made = r.montages || 1, asked = r.requested || made;
     setState(data.state === "done" ? "done" : "stopped");
+    $("timer").textContent = data.took ? "took " + clock(data.took) : "";
     $("result").style.display = "";
     $("rsummary").textContent = (asked > made ? made + " of " + asked + " montages (footage used up)"
       : made + " montage" + (made > 1 ? "s" : "")) +

@@ -1158,6 +1158,65 @@ class ProbeCacheTest(unittest.TestCase):
         self.assertTrue(second["has_audio"])
 
 
+class JobTimerTest(unittest.TestCase):
+    """The build panel's run timer and estimate, read from the pipeline's own log lines."""
+
+    def feed(self, job, lines):
+        for line, now in lines:
+            job.append(line, now)
+        return job.snapshot()
+
+    def started(self):
+        job = gui.Job()
+        job.state, job.job_started = "running", 100.0
+        job._base = (100.0, 0)
+        return job
+
+    def test_the_scan_reports_progress_and_a_time_left(self):
+        job = self.started()
+        self.feed(job, [("[montage] scanned 1/96: a.mp4", 100.0),
+                        ("[montage] scanned 40/96: b.mp4", 160.0)])
+        progress = job.snapshot()["progress"]
+        self.assertEqual((progress["phase"], progress["done"], progress["total"]),
+                         ("scanning", 40, 96))
+        self.assertEqual(progress["eta"], 86)  # 39 files in 60 s, 56 still to go
+
+    def test_cached_files_count_as_scan_progress(self):
+        job = self.started()
+        progress = self.feed(job, [("cached 1/10: a.mp4", 100.0),
+                                   ("cached 5/10: b.mp4", 120.0)])["progress"]
+        self.assertEqual((progress["phase"], progress["done"], progress["eta"]),
+                         ("scanning", 5, 25))
+
+    def test_the_render_estimate_counts_the_montages_left(self):
+        job = self.started()
+        progress = self.feed(job, [
+            ("[montage] timeline -> x.edl.json (8.0s) [montage 2/3]", 170.0),
+            ("[montage] clip 1/8 rendered", 175.0),
+            ("[montage] clip 3/8 rendered", 205.0)])["progress"]
+        self.assertEqual((progress["phase"], progress["done"], progress["total"]),
+                         ("rendering", 3, 8))
+        self.assertEqual(progress["eta"], 150)  # 15 s a clip, 5 left, montages 2 and 3
+
+    def test_the_last_clip_leaves_no_estimate_to_show(self):
+        job = self.started()
+        progress = self.feed(job, [("clip 7/8 rendered", 175.0),
+                                   ("clip 8/8 rendered", 190.0)])["progress"]
+        self.assertEqual(progress["done"], 8)
+        self.assertIsNone(progress["eta"])
+
+    def test_a_finished_job_reports_how_long_it_took(self):
+        job = self.started()
+        job.job_started = time.time() - 5
+        self.assertIsNone(job.snapshot()["took"])
+        job._publish([], [], 0, 0, "done")
+        self.assertAlmostEqual(job.snapshot()["took"], 5, delta=1)
+
+    def test_the_page_offers_the_timer(self):
+        self.assertIn('id="timer"', gui.PAGE)
+        self.assertIn("timerText", gui.PAGE)
+
+
 class SourceSafetyTest(unittest.TestCase):
     """A build reads the clips; it must never be able to write over one of them."""
 
