@@ -235,6 +235,28 @@ def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
     return sources, cfg, music
 
 
+def run_config(payload: dict) -> tuple[list[dict], str | None]:
+    """Route a page request to the queue: a date pick, a random draw, or chosen files.
+
+    One place decides, so a new mode cannot be understood by ``date_config`` and still be
+    turned away here -- the bug that made "every ready day" answer "select at least one
+    video file".
+    """
+    mode = (payload.get("mode") or "files").lower()
+    if mode in DATE_MODES:
+        return date_config(payload)
+    if mode == "random":
+        return random_config(payload)
+    sources, cfg, music = job_config(payload)
+    span = library.span_of(sources) or "montage"
+    return [{"sources": sources, "cfg": cfg,
+             "out": VIDEO_DIR / f"{span}_montage.mp4",
+             "timeline": JSON_DIR / f"{span}_montage.edl.json",
+             "asr": bool(payload.get("asr")),
+             "laugh": bool(payload.get("laugh")),
+             "label": "selection"}], music
+
+
 def _check_roots(value) -> list[str]:
     """One or more folders, given as a list or a semicolon/comma separated string."""
     items = value if isinstance(value, (list, tuple)) else [value]
@@ -305,6 +327,7 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
 
 
 DAY_READY = 3  # at least this many videos on a day and the panel marks it ready
+DATE_MODES = ("day", "month", "days")  # the three ways the dates panel asks for a build
 
 
 def ready_days(entries: list[dict], month: str, orientation: str = "any") -> list[str]:
@@ -335,7 +358,7 @@ def _date_job(picks: list[dict], stem: str, suffix: str, orientation: str,
 def date_config(payload: dict) -> tuple[list[dict], str | None]:
     """Resolve a day/month/every-ready-day request into build jobs -- two when splitting."""
     mode = (payload.get("mode") or "").lower()
-    if mode not in ("day", "month", "days"):
+    if mode not in DATE_MODES:
         raise ValueError(f"unknown mode: {mode!r}")
     roots = _check_roots(payload.get("roots") or payload.get("root") or "")
     entries = library.Library().entries(roots)
@@ -1453,20 +1476,7 @@ class Handler(BaseHTTPRequestHandler):
                 edl, out, timeline = trim_config(payload.get("edl") or "",
                                                  payload.get("drop") or [])
             else:
-                mode = (payload.get("mode") or "files").lower()
-                if mode in ("day", "month"):
-                    jobs, music = date_config(payload)
-                elif mode == "random":
-                    jobs, music = random_config(payload)
-                else:
-                    sources, cfg, music = job_config(payload)
-                    span = library.span_of(sources) or "montage"
-                    jobs = [{"sources": sources, "cfg": cfg,
-                             "out": VIDEO_DIR / f"{span}_montage.mp4",
-                             "timeline": JSON_DIR / f"{span}_montage.edl.json",
-                             "asr": bool(payload.get("asr")),
-                             "laugh": bool(payload.get("laugh")),
-                             "label": "selection"}]
+                jobs, music = run_config(payload)
         except (ValueError, OSError) as exc:
             return self._json({"error": str(exc)}, 400)
         if JOB.busy():

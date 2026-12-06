@@ -773,6 +773,14 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(gui.ready_days(entries, "2026-11"), ["2026-11-08", "2026-11-10"])
         self.assertEqual(gui.ready_days(entries, "2026-12", "horizontal"), [])
 
+    def test_run_config_routes_every_ready_day_instead_of_asking_for_files(self):
+        entries = [_clip(f"/v/{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00") for i in range(3)]
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, _ = gui.run_config({"mode": "days", "roots": [td], "month": "2026-11"})
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(len(jobs[0]["sources"]), 3)
+
     def test_the_dates_panel_offers_every_ready_day_in_one_press(self):
         self.assertIn("buildDate('days')", gui.PAGE)
         self.assertIn('id="alldays"', gui.PAGE)
