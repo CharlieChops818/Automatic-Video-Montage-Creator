@@ -189,6 +189,27 @@ def _pick_folder() -> str | None:
     return str(Path(picked).resolve()) if picked else None
 
 
+def _music(value) -> str | None:
+    """The music bed a request named: an existing file, or an error."""
+    music = value or None
+    if music:
+        music = str(Path(music).expanduser().resolve())
+        if not Path(music).is_file():
+            raise ValueError(f"music file not found: {music}")
+    return music
+
+
+def _shape(payload: dict, orientation: str) -> dict:
+    """The output size for this request: the orientation's default unless the page set one."""
+    shape = pick.shape_for(orientation)
+    if payload.get("width") or payload.get("height"):
+        fit = payload.get("fit") if payload.get("fit") in ("pad", "fill") else shape["fit"]
+        shape = {"width": _int(payload.get("width"), shape["width"], 240, 4096),
+                 "height": _int(payload.get("height"), shape["height"], 240, 4096),
+                 "fit": fit}
+    return shape
+
+
 def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
     """Validate a GUI request into agent.run arguments."""
     sources = [str(Path(s).expanduser().resolve()) for s in payload.get("sources") or []]
@@ -198,11 +219,7 @@ def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
         if not Path(source).is_file():
             raise ValueError(f"not a file: {source}")
 
-    music = payload.get("music") or None
-    if music:
-        music = str(Path(music).expanduser().resolve())
-        if not Path(music).is_file():
-            raise ValueError(f"music file not found: {music}")
+    music = _music(payload.get("music"))
 
     cfg = {
         "target": _num(payload.get("target"), 45.0, 2.0, 3600.0),
@@ -260,11 +277,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
     if not entries:
         raise ValueError(f"no videos found in {', '.join(roots)}")
 
-    music = payload.get("music") or None
-    if music:
-        music = str(Path(music).expanduser().resolve())
-        if not Path(music).is_file():
-            raise ValueError(f"music file not found: {music}")
+    music = _music(payload.get("music"))
 
     wanted = str(payload.get("orientation") or "any")
     split = bool(payload.get("split"))
@@ -293,15 +306,9 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
                 raise
             log(f"{orientation}: {exc}")
             continue
-        shape = pick.shape_for(orientation)
-        if payload.get("width") or payload.get("height"):
-            fit = payload.get("fit") if payload.get("fit") in ("pad", "fill") else shape["fit"]
-            shape = {"width": _int(payload.get("width"), shape["width"], 240, 4096),
-                     "height": _int(payload.get("height"), shape["height"], 240, 4096),
-                     "fit": fit}
         cfg = {"target": target or len(picks) * pick.SECONDS_PER_VIDEO,
                "per_source": per_source, "montages": _int(payload.get("montages"), 1, 1, 6),
-               "chrono": True, **shape}
+               "chrono": True, **_shape(payload, orientation)}
         suffix = orientation if split else ("day" if mode == "day" else "spread")
         span = library.span(p["day"] for p in picks) or stem
         out = VIDEO_DIR / f"{span}_{suffix}.mp4"
@@ -336,11 +343,7 @@ def random_config(payload: dict) -> tuple[list[dict], str | None]:
     exists for tests to pin it, not for the page.
     """
     roots = _check_roots(payload.get("roots") or payload.get("root") or "")
-    music = payload.get("music") or None
-    if music:
-        music = str(Path(music).expanduser().resolve())
-        if not Path(music).is_file():
-            raise ValueError(f"music file not found: {music}")
+    music = _music(payload.get("music"))
 
     pool = _cached_pool(roots)
     if len(pool) < pick.RANDOM_VIDEOS:
@@ -350,17 +353,11 @@ def random_config(payload: dict) -> tuple[list[dict], str | None]:
     rng = random.Random(int(seed)) if seed not in (None, "") else random.Random()
     picks = rng.sample(pool, pick.RANDOM_VIDEOS)
 
-    shape = pick.shape_for("any")
-    if payload.get("width") or payload.get("height"):
-        fit = payload.get("fit") if payload.get("fit") in ("pad", "fill") else shape["fit"]
-        shape = {"width": _int(payload.get("width"), shape["width"], 240, 4096),
-                 "height": _int(payload.get("height"), shape["height"], 240, 4096),
-                 "fit": fit}
     cfg = {"target": pick.RANDOM_VIDEOS * pick.RANDOM_CLIP_SECONDS, "per_source": 1,
            "min_dur": pick.RANDOM_CLIP_SECONDS, "max_dur": pick.RANDOM_CLIP_SECONDS,
-           "tol": 0.0, "window_max": pick.RANDOM_WINDOW, "montages": 1, "chrono": False,
+           "tol": 0.0, "window_max": pick.RANDOM_WINDOW,
            "strict_window": True,  # a cut may use a shorter window, never run past it
-           **shape}
+           **_shape(payload, "any")}
     base = time.strftime("random_%Y%m%d-%H%M%S")
     stem, number = base, 2
     while ((VIDEO_DIR / f"{stem}.mp4").exists()
@@ -380,7 +377,7 @@ def _edl_file(name: str) -> Path:
     """
     leaf = Path(str(name or "").replace("\\", "/")).name
     path = (JSON_DIR / leaf).resolve()
-    if not leaf or path.parent != JSON_DIR.resolve() or not path.is_file():
+    if path.parent != JSON_DIR.resolve() or not path.is_file():
         raise ValueError(f"no timeline named {name}")
     return path
 
@@ -392,7 +389,7 @@ def clips_view(name: str) -> dict:
     clips = edl.get("clips") or []
     if not clips:
         raise ValueError(f"{name} has no clips")
-    return {"edl": path.name, "duration": edlmod.duration(edl),
+    return {"edl": path.name,
             "clips": [{"id": c["id"], "index": i + 1, "name": Path(c["src"]).name,
                        "in": c["in"], "dur": c["dur"],
                        "thumb": f"/thumb/{path.name}/{c['id']}.jpg"}
@@ -460,8 +457,8 @@ class Job:
         self.round = (0, 0)        # (this montage, of) while rendering
         self._base = (0.0, 0)      # (time, count) when the current phase was first seen
 
-    def start(self, jobs: list[dict], music: str | None) -> None:
-        """Queue one or more builds (a split orientation run is two) on a worker thread."""
+    def _begin(self) -> None:
+        """Clear the pane for a new job, whichever worker is about to run."""
         cancel_clear()  # a stop from the last run must not kill this one
         with self.lock:
             self.state, self.lines = "running", []
@@ -470,18 +467,15 @@ class Job:
             self.job_started, self.finished = time.time(), None
             self.phase, self.done, self.total = "", 0, 0
             self.eta, self.round = None, (0, 0)
+
+    def start(self, jobs: list[dict], music: str | None) -> None:
+        """Queue one or more builds (a split orientation run is two) on a worker thread."""
+        self._begin()
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def start_trim(self, edl: dict, out: Path, timeline: Path) -> None:
         """Render a timeline with clips removed through the same pane, as its own job."""
-        cancel_clear()
-        with self.lock:
-            self.state, self.lines = "running", []
-            self.report = self.error = self.output = None
-            self.outputs = []
-            self.job_started, self.finished = time.time(), None
-            self.phase, self.done, self.total = "", 0, 0
-            self.eta, self.round = None, (0, 0)
+        self._begin()
         threading.Thread(target=self._trim_work, args=(edl, out, timeline),
                          daemon=True).start()
 
@@ -657,7 +651,7 @@ PAGE = """<!doctype html>
   #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:1px 0; }
   .editor { margin-top:10px; }
   .cliplist { max-height:330px; overflow:auto; margin:8px 0; }
-  .cliprow { display:grid; grid-template-columns:auto 96px 40px minmax(0,1fr) auto;
+  .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto;
     gap:8px; align-items:center; padding:3px 0; cursor:pointer; }
   .cliprow img { width:96px; height:54px; object-fit:cover; border-radius:4px; background:#8882; }
   .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -898,15 +892,20 @@ async function runBuild(payload) {
   poll();
 }
 
-async function start() {
-  if (!sel.size) { setState("select at least one video first"); return; }
+// The output size every Build button asks for: the orientation box decides it.
+function outputSize() {
   const [size, fit] = $("orient").value.split(":");
   const [width, height] = size.split("x").map(Number);
+  return { width, height, fit };
+}
+
+async function start() {
+  if (!sel.size) { setState("select at least one video first"); return; }
   const payload = {
     sources: [...sel.keys()],
     target: Number($("target").value), per_source: Number($("persource").value),
     min_dur: Number($("mindur").value), max_dur: Number($("maxdur").value),
-    width, height, fit, music: $("music").value.trim(),
+    ...outputSize(), music: $("music").value.trim(),
     montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
   };
   runBuild(payload);
@@ -1239,14 +1238,12 @@ function renderDays() {
 }
 
 async function buildDate(mode, day) {
-  const [size, fit] = $("orient").value.split(":");
-  const [width, height] = size.split("x").map(Number);
   const payload = {
     mode, roots: [$("libroot").value.trim() || $("path").value.trim()],
     date: day || null, month: lib.month || null,
     orientation: orient, split: $("split").checked,
     videos: Number($("videos").value), max_clips: Number($("maxclips").value),
-    width, height, fit, per_source: Number($("persource").value),
+    ...outputSize(), per_source: Number($("persource").value),
     target: Number($("target").value) || null,
     music: $("music").value.trim(),
     montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
@@ -1256,10 +1253,8 @@ async function buildDate(mode, day) {
 
 // Ten random files with scanned signals, six seconds each: one press, one new cut.
 async function randomBuild() {
-  const [size, fit] = $("orient").value.split(":");
-  const [width, height] = size.split("x").map(Number);
   runBuild({ mode: "random", roots: [$("libroot").value.trim() || $("path").value.trim()],
-    width, height, fit, music: $("music").value.trim() });
+    ...outputSize(), music: $("music").value.trim() });
 }
 
 document.addEventListener("input", saveInputs);
@@ -1306,7 +1301,7 @@ class Handler(BaseHTTPRequestHandler):
                                                query.get("orientation", ["any"])[0]))
             if url.path == "/api/clips":
                 query = parse_qs(url.query)
-                return self._json(clips_view(unquote(query.get("edl", [""])[0])))
+                return self._json(clips_view(query.get("edl", [""])[0]))
             if url.path.startswith("/thumb/"):
                 parts = url.path.split("/")
                 if len(parts) == 4 and parts[3].endswith(".jpg"):
@@ -1332,53 +1327,44 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/stop":
             return self._json({"stopping": JOB.stop()})
-        if path == "/api/trim":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                payload = json.loads(self.rfile.read(length) or b"{}")
-            except ValueError:
-                return self._json({"error": "request body is not JSON"}, 400)
-            return self._post_trim(payload)
-        if path != "/api/run":
+        if path not in ("/api/run", "/api/trim"):
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length) or b"{}")
-            mode = (payload.get("mode") or "files").lower()
-            if mode in ("day", "month"):
-                jobs, music = date_config(payload)
-            elif mode == "random":
-                jobs, music = random_config(payload)
+        except ValueError:
+            return self._json({"error": "request body is not JSON"}, 400)
+        trim = path == "/api/trim"  # a trim renders through the same pane, as one job
+        try:
+            if trim:
+                edl, out, timeline = trim_config(payload.get("edl") or "",
+                                                 payload.get("drop") or [])
             else:
-                sources, cfg, music = job_config(payload)
-                span = library.span_of(sources) or "montage"
-                jobs = [{"sources": sources, "cfg": cfg,
-                         "out": VIDEO_DIR / f"{span}_montage.mp4",
-                         "timeline": JSON_DIR / f"{span}_montage.edl.json",
-                         "asr": bool(payload.get("asr")), "laugh": bool(payload.get("laugh")),
-                         "label": "selection"}]
+                mode = (payload.get("mode") or "files").lower()
+                if mode in ("day", "month"):
+                    jobs, music = date_config(payload)
+                elif mode == "random":
+                    jobs, music = random_config(payload)
+                else:
+                    sources, cfg, music = job_config(payload)
+                    span = library.span_of(sources) or "montage"
+                    jobs = [{"sources": sources, "cfg": cfg,
+                             "out": VIDEO_DIR / f"{span}_montage.mp4",
+                             "timeline": JSON_DIR / f"{span}_montage.edl.json",
+                             "asr": bool(payload.get("asr")),
+                             "laugh": bool(payload.get("laugh")),
+                             "label": "selection"}]
         except (ValueError, OSError) as exc:
             return self._json({"error": str(exc)}, 400)
         if JOB.busy():
             return self._json({"error": "a build is already running"}, 409)
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
         JSON_DIR.mkdir(parents=True, exist_ok=True)
+        if trim:
+            JOB.start_trim(edl, out, timeline)
+            return self._json({"state": "running", "output": out.name})
         JOB.start(jobs, music)
         self._json({"state": "running"})
-
-    def _post_trim(self, payload: dict) -> None:
-        """Re-render one finished timeline without the clips the page ticked."""
-        try:
-            edl, out, timeline = trim_config(payload.get("edl") or "",
-                                             payload.get("drop") or [])
-        except (ValueError, OSError) as exc:
-            return self._json({"error": str(exc)}, 400)
-        if JOB.busy():
-            return self._json({"error": "a build is already running"}, 409)
-        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
-        JSON_DIR.mkdir(parents=True, exist_ok=True)
-        JOB.start_trim(edl, out, timeline)
-        self._json({"state": "running", "output": out.name})
 
     def _json(self, payload: dict, status: int = 200) -> None:
         self._body(json.dumps(payload).encode(), "application/json", status)
