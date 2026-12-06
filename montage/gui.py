@@ -432,6 +432,9 @@ class Job:
         marker = ROUND.search(line)
         if marker:
             self.round = (int(marker.group(1)), int(marker.group(2)))
+            # the finished montage's counts are not this one's: show the new number alone
+            # until its own clips land, rather than 4/4 beside a montage that has not started
+            self.phase, self.done, self.total, self.eta = "", 0, 0, None
         counted, phase = SCANNED.search(line), "scanning"
         if not counted:
             counted, phase = RENDERED.search(line), "rendering"
@@ -459,12 +462,12 @@ class Job:
             progress = None
             if self.total:
                 progress = {"phase": self.phase, "done": self.done, "total": self.total,
-                            "montage": self.round[0], "montages": self.round[1],
                             "eta": None if self.eta is None else round(self.eta)}
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
                     "outputs": outputs, "missing": [b for b in BINARIES if not have(b)],
                     "started": STARTED, "stale": stale_code(), "progress": progress,
+                    "montage": self.round[0], "montages": self.round[1],
                     "elapsed": (round(time.time() - self.job_started)
                                 if self.job_started else None),
                     "took": (round(self.finished - self.job_started)
@@ -609,7 +612,7 @@ function timerText(data) {
   const bits = [];
   if (data.elapsed != null) bits.push(clock(data.elapsed));
   const p = data.progress;
-  if (p && p.montage) bits.push("montage " + p.montage + " of " + p.montages);
+  if (data.montage) bits.push("montage " + data.montage + " of " + data.montages);
   if (p) bits.push(p.phase + " " + p.done + "/" + p.total);
   if (p && p.eta) bits.push("~" + clock(p.eta) + " left");
   return bits.join(" \u00b7 ");
