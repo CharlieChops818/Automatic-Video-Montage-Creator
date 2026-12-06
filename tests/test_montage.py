@@ -606,6 +606,10 @@ class GuiPageTest(unittest.TestCase):
         self.assertIn("stopped early", gui.PAGE)
         self.assertIn('data.state === "done" ? ""', gui.PAGE)  # the note follows the outcome
 
+    def test_the_result_names_the_jobs_that_failed(self):
+        self.assertIn('id="rnote"', gui.PAGE)
+        self.assertIn("(r.failed || [])", gui.PAGE)
+
     def test_each_day_row_carries_the_sweep_state_for_it(self):
         self.assertIn("function paintDays()", gui.PAGE)
         self.assertIn('row.className = "row dayrow"', gui.PAGE)
@@ -1766,16 +1770,28 @@ class DaySweepTest(unittest.TestCase):
         self.assertEqual(job.snapshot()["days"],
                          {"2025-11-03": "done", "2025-11-04": "done"})
 
-    def test_a_failed_day_stops_the_sweep_and_the_rest_are_skipped(self):
+    def test_a_failed_day_is_marked_and_the_sweep_builds_the_rest(self):
         job, jobs = self.days("2025-11-03", "2025-11-04", "2025-11-05")
-        self.run_sweep(job, jobs, [None, ValueError("encoder died")])
-        self.assertEqual(job.snapshot()["days"], {"2025-11-03": "done",
-                                                   "2025-11-04": "failed",
-                                                   "2025-11-05": "skipped"})
-        # the montage the first day finished is on disk, so it is still a result to show
-        self.assertEqual([p["label"] for p in job.snapshot()["report"]["parts"]],
-                         ["2025-11-03"])
-        self.assertEqual(job.snapshot()["error"], "encoder died")
+        self.run_sweep(job, jobs, [None, ValueError("encoder died"), None])
+        data = job.snapshot()
+        self.assertEqual(data["days"], {"2025-11-03": "done", "2025-11-04": "failed",
+                                         "2025-11-05": "done"})
+        # the two days that rendered are a result, and the page is told which one did not
+        self.assertEqual([p["label"] for p in data["report"]["parts"]],
+                         ["2025-11-03", "2025-11-05"])
+        self.assertEqual(data["report"]["failed"],
+                         [{"label": "2025-11-04", "error": "encoder died"}])
+        self.assertEqual(data["state"], "done")
+        self.assertIsNone(data["error"])
+
+    def test_every_day_failing_is_an_error_that_says_why(self):
+        job, jobs = self.days("2025-11-03", "2025-11-04")
+        self.run_sweep(job, jobs, [ValueError("disk full"), ValueError("disk full")])
+        data = job.snapshot()
+        self.assertEqual((data["state"], data["error"]), ("error", "disk full"))
+        self.assertEqual([f["label"] for f in data["report"]["failed"]],
+                         ["2025-11-03", "2025-11-04"])
+        self.assertEqual(data["outputs"], [])
 
     def test_a_stopped_sweep_says_so_on_the_day_it_was_on(self):
         job, jobs = self.days("2025-11-03", "2025-11-04")

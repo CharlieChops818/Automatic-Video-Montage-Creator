@@ -636,17 +636,27 @@ class Job:
         parts: list[dict] = []
         names: list[str] = []
         made = asked = 0
+        failed: list[dict] = []  # jobs that threw: a sweep marks that day and moves on
         current = None  # the day this sweep is on, for the panel's per-day state
         try:
             bed = {"file": music, "offset": 0.0, "volume": 0.45} if music else None
             for index, job in enumerate(jobs):
                 current = job.get("day")
                 self._day(current, "building")
-                log(f"--- {job.get('label') or 'montage'}")
-                report = agent.run(job["sources"], cfg=job["cfg"], out=job["out"],
-                                   timeline=job["timeline"], music=bed,
-                                   use_asr=bool(job.get("asr")),
-                                   use_laugh=bool(job.get("laugh")))
+                label = job.get("label") or "montage"  # the day, its orientation and its count
+                log(f"--- {label}")
+                try:
+                    report = agent.run(job["sources"], cfg=job["cfg"], out=job["out"],
+                                       timeline=job["timeline"], music=bed,
+                                       use_asr=bool(job.get("asr")),
+                                       use_laugh=bool(job.get("laugh")))
+                except Cancelled:
+                    raise  # the stop button ends the sweep, not one day of it
+                except Exception as exc:  # one day's failure is not the sweep's
+                    log(f"{label} failed: {exc}")
+                    self._day(current, "failed")
+                    failed.append({"label": label, "error": str(exc)})
+                    continue
                 produced = [p.get("output") for p in report.get("parts") or []
                             if p.get("output")]
                 if not produced and report.get("output"):
@@ -666,7 +676,10 @@ class Job:
                 # a split run builds the same day twice: only its last job finishes the day
                 if current and not any(other.get("day") == current for other in jobs[index + 1:]):
                     self._day(current, "done")
-            self._publish(parts, names, made, asked, "done")
+            # a sweep that marked days failed still finished: only nothing at all is an error
+            error = failed[0]["error"] if failed and not names else None
+            self._publish(parts, names, made, asked, "error" if error else "done",
+                          error=error, failed=failed)
         except Cancelled:  # the page's stop button: keep what finished, no error
             log("stopped")
             self._settle_days(current, "stopped")
@@ -709,8 +722,9 @@ class Job:
                     self.days[day] = "skipped"
 
     def _publish(self, parts: list[dict], names: list[str], made: int, asked: int,
-                 state: str, error: str | None = None) -> None:
-        """Hand the page the montages finished so far, however the run ended."""
+                 state: str, error: str | None = None,
+                 failed: list[dict] | None = None) -> None:
+        """Hand the page the montages finished so far and the jobs that never did."""
         with self.lock:
             self.report = {
                 "clips": sum(p["clips"] for p in parts),
@@ -719,6 +733,7 @@ class Job:
                 "montages": made,
                 "requested": asked,
                 "parts": parts,
+                "failed": list(failed or ()),
             }
             self.outputs = names
             self.output = names[0] if names else None
@@ -1005,6 +1020,7 @@ PAGE = """<!doctype html>
 
 <div class="panel" id="result" style="display:none">
   <strong id="rsummary"></strong>
+  <div id="rnote" class="muted"></div>
   <div id="players"></div>
 </div>
 
@@ -1274,6 +1290,8 @@ function showResult(data, prefix) {
     : made + " montage" + (made > 1 ? "s" : "")) +
     " \u00b7 " + (r.clips || 0) + " clips \u00b7 " + (r.duration || 0) + "s of video" +
     (data.state === "done" ? "" : " \u00b7 stopped early");
+  $("rnote").textContent = (r.failed || [])
+    .map((job) => job.label + ": " + job.error).join(" \u00b7 ");  // named by the server
   const key = (data.outputs || []).join("|");
   if (key === shown) return;  // already on screen: rebuilding the cards would restart it
   shown = key;
