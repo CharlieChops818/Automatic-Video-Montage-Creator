@@ -761,6 +761,56 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(view["days"][0]["total"], 6)
         self.assertEqual(view["date_sources"]["filename"], 6)
 
+    def test_the_scan_counts_the_files_it_probes_for_the_page_bar(self):
+        meta = {"width": 1920, "height": 1080, "rotation": 0, "duration": 4.0, "taken": None}
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(3):
+                (Path(td) / f"2026110812{i:02d}00.mp4").write_bytes(b"x")
+            with mock.patch.object(library, "_probe_meta", return_value=dict(meta)), \
+                    mock.patch.object(library, "cache_root", return_value=Path(td) / "cache"):
+                view = gui.library_view(
+                    td, progress=lambda done, total, label: seen.append((done, total)))
+        self.assertEqual(view["total"], 3)
+        self.assertEqual(seen, [(1, 3), (2, 3), (3, 3)])  # one step per probed file
+
+    def test_a_cached_scan_probes_nothing_to_show(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "20261108120000.mp4").write_bytes(b"x")
+            with mock.patch.object(library, "cache_root", return_value=Path(td) / "cache"):
+                gui.library_view(td, progress=lambda done, total, label: seen.append(done))
+                seen.clear()  # the first scan probed it; the second reads the cache
+                gui.library_view(td, progress=lambda done, total, label: seen.append(done))
+        self.assertEqual(seen, [])
+
+
+class ScanBarTest(unittest.TestCase):
+    """The dates panel probes a folder before it can answer: the bar counts those files."""
+
+    def test_the_status_carries_a_scan_only_while_it_probes(self):
+        self.assertIsNone(gui.SCAN.snapshot())  # idle: nothing for the bar to show
+        gui.SCAN.begin()
+        try:
+            gui.SCAN.step(4, 12)
+            self.assertEqual(gui.SCAN.snapshot(),
+                             {"phase": "probing", "done": 4, "total": 12})
+        finally:
+            gui.SCAN.clear()
+        self.assertIsNone(gui.SCAN.snapshot())
+
+    def test_library_view_hands_the_bar_to_the_probe(self):
+        step = gui.SCAN.step
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(gui.library, "Library") as factory:
+                factory.return_value.entries.return_value = []
+                gui.library_view(td, progress=step)
+        self.assertIs(factory.call_args.kwargs["progress"], step)
+
+    def test_the_page_watches_the_scan_beside_the_request(self):
+        self.assertIn("scanning " + '" + barText(data.scan)', gui.PAGE)
+        self.assertIn("clearInterval(watch)", gui.PAGE)
+
 
 class RandomTest(unittest.TestCase):
     """A random montage: ten files that are already scanned, six seconds from each."""

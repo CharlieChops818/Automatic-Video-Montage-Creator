@@ -300,12 +300,13 @@ class Library:
 
     def __init__(self, cache: str | Path | None = None, include_exports: bool = False,
                  include_lowres: bool = False, skips: tuple[str, ...] = (),
-                 workers: int = 8):
+                 workers: int = 8, progress=None):
         self.cache = cache_root(cache)
         self.include_exports = include_exports
         self.include_lowres = include_lowres
         self.skips = tuple(skips)
         self.workers = max(1, int(workers))
+        self.progress = progress  # a caller drawing a bar: (done, total, file name)
 
     def files(self, roots) -> list[Path]:
         found: list[Path] = []
@@ -366,6 +367,8 @@ class Library:
                     row = {"size": stat.st_size, "mtime": stat.st_mtime, **meta}
                     cache[str(path)] = row
                     rows[str(path)] = row
+                    if self.progress is not None:  # the page's bar: one step per file
+                        self.progress(done, len(todo), path.name)
                     if done % 200 == 0 or done == len(todo):
                         log(f"library: {done}/{len(todo)} probed - {path}")
             self._save_cache(cache)

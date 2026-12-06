@@ -249,10 +249,47 @@ def _check_roots(value) -> list[str]:
     return roots
 
 
-def library_view(root_text, month: str | None = None, orientation: str = "any") -> dict:
-    """Months and days with counts, for the Dates panel."""
+class Scan:
+    """The library scan a request is running, for the page's bar.
+
+    The dates panel asks for a whole folder at once, and that reply only lands once every
+    new file has been probed: seconds a folder with no count to show. The page polls this
+    beside the request instead of waiting for the answer.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.done = self.total = 0
+
+    def begin(self) -> None:
+        with self.lock:
+            self.done = self.total = 0
+
+    def step(self, done: int, total: int, _label: str = "") -> None:
+        with self.lock:
+            self.done, self.total = done, total
+
+    def clear(self) -> None:
+        with self.lock:
+            self.done = self.total = 0
+
+    def snapshot(self) -> dict | None:
+        """What the page's bar needs while files are probed, or None when nothing is."""
+        with self.lock:
+            if not self.total:
+                return None
+            return {"phase": "probing", "done": self.done, "total": self.total}
+
+
+def library_view(root_text, month: str | None = None, orientation: str = "any",
+                 progress=None) -> dict:
+    """Months and days with counts, for the Dates panel.
+
+    ``progress`` gets one call per file the first scan has to probe, so the page can draw
+    a bar while it waits for the reply.
+    """
     roots = _check_roots(root_text)
-    entries = library.Library().entries(roots)
+    entries = library.Library(progress=progress).entries(roots)
     months = library.month_summary(entries, orientation)
     if not months:
         return {"roots": roots, "total": 0, "months": [], "month": None, "days": [],
@@ -618,6 +655,7 @@ class Job:
 
 
 JOB = Job()
+SCAN = Scan()  # the dates panel's probe, reported beside the build's progress
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Montage</title>
@@ -628,6 +666,7 @@ PAGE = """<!doctype html>
   h1 { font-size:19px; margin:0 0 2px; }
   .muted { opacity:.65; font-size:13px; }
   #timer { font-variant-numeric: tabular-nums; }
+  #bar { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   input[type=text], input[type=number], select { padding:6px 8px; border:1px solid var(--line);
     border-radius:6px; font:inherit; background:transparent; color:inherit; }
@@ -740,6 +779,7 @@ PAGE = """<!doctype html>
     <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
     <span id="state" class="muted">ready</span>
     <span id="timer" class="muted"></span>
+    <span id="bar" class="muted"></span>
   </div>
   <pre id="log"></pre>
 </div>
@@ -768,6 +808,16 @@ const clock = (seconds) => {
 // "0:42 \u00b7 montage 2 of 3 \u00b7 rendering 3/8 \u00b7 ~4:10 left": the status carries the
 // elapsed seconds, so this is formatting only; the estimate appears once the pipeline has
 // a rate, and belongs beside the montage it counts the rest of.
+// The bar the CLI draws on a terminal, from the counts the status already carries.
+function barText(p) {
+  const width = 24, total = p.total || 0;
+  if (!total) return "";
+  const done = Math.max(0, Math.min(p.done || 0, total));
+  const filled = Math.round(width * done / total);
+  return "[" + "#".repeat(filled) + "-".repeat(width - filled) + "] " + done + "/" +
+    total + " (" + Math.floor(100 * done / total) + "%)";
+}
+
 function timerText(data) {
   const bits = [];
   if (data.elapsed != null) bits.push(clock(data.elapsed));
@@ -951,6 +1001,7 @@ function renderStatus(data) {
   // one expression, so a finished build's "took" is never left beside a running state
   $("timer").textContent = busy ? timerText(data)
     : (data.took ? "took " + clock(data.took) : "");
+  $("bar").textContent = busy && data.progress ? barText(data.progress) : "";
   if (busy) {
     $("run").disabled = true;
     setState(data.state === "stopping" ? "stopping\\u2026" : "working\\u2026");
@@ -1182,16 +1233,30 @@ async function scanLibrary(month) {
   const url = "/api/library?path=" + encodeURIComponent(root) +
     "&orientation=" + encodeURIComponent(orient) + (month ? "&month=" + encodeURIComponent(month) : "");
   $("stop").disabled = false;
-  const res = await fetch(url);
-  $("stop").disabled = true;
-  const data = await res.json();
-  if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
-  lib = data;
-  renderMonths();
-  renderDays();
-  const src = Object.entries(data.date_sources || {}).map(([k, v]) => k + " " + v).join(", ");
-  $("planinfo").textContent = data.total + " video(s) in " + data.months.length +
-    " month(s)" + (src ? " | dates from " + src : "");
+  // Probing is the slow half and the reply only lands when it is done, so the bar is fed by
+  // the status polled beside the request; a build's own poll keeps the bar while it runs.
+  const watch = setInterval(async () => {
+    let data;
+    try { data = await (await fetch("/api/status")).json(); } catch (err) { return; }
+    if (data.state === "running" || data.state === "stopping") return;
+    $("timer").textContent = "";
+    $("bar").textContent = data.scan ? "scanning " + barText(data.scan) : "";
+  }, 500);
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
+    lib = data;
+    renderMonths();
+    renderDays();
+    const src = Object.entries(data.date_sources || {}).map(([k, v]) => k + " " + v).join(", ");
+    $("planinfo").textContent = data.total + " video(s) in " + data.months.length +
+      " month(s)" + (src ? " | dates from " + src : "");
+  } finally {
+    clearInterval(watch);
+    $("stop").disabled = true;
+    poll();  // the bar and timer go back to what the pipeline is (not) doing
+  }
 }
 
 function renderMonths() {
@@ -1296,9 +1361,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"paths": [folder] if folder else []})
             if url.path == "/api/library":
                 query = parse_qs(url.query)
-                return self._json(library_view(query.get("path", [""])[0],
-                                               query.get("month", [None])[0],
-                                               query.get("orientation", ["any"])[0]))
+                SCAN.begin()  # the page polls status while this probe runs
+                try:
+                    view = library_view(query.get("path", [""])[0],
+                                        query.get("month", [None])[0],
+                                        query.get("orientation", ["any"])[0],
+                                        progress=SCAN.step)
+                finally:
+                    SCAN.clear()  # cleared before the reply, so the bar empties with it
+                return self._json(view)
             if url.path == "/api/clips":
                 query = parse_qs(url.query)
                 return self._json(clips_view(query.get("edl", [""])[0]))
@@ -1308,7 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
                     image = _thumb(unquote(parts[2]), unquote(parts[3][:-4]))
                     return self._body(image.read_bytes(), "image/jpeg")
             if url.path == "/api/status":
-                return self._json(JOB.snapshot())
+                return self._json({**JOB.snapshot(), "scan": SCAN.snapshot()})
             if url.path == "/api/browse":
                 return self._json({"paths": _pick_videos()})
             if url.path.startswith("/output/"):
