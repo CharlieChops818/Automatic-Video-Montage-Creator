@@ -561,7 +561,11 @@ def _read_last() -> dict | None:
         return None
     if not isinstance(report, dict) or not isinstance(names, list):
         return None
-    return {"report": report, "outputs": [name for name in names if isinstance(name, str)]}
+    state = record.get("state")
+    return {"report": report,
+            "outputs": [name for name in names if isinstance(name, str)],
+            # a record kept before the outcome was names it as finished, which it always was
+            "state": state if isinstance(state, str) else "done"}
 
 
 def _write_last(record: dict) -> None:
@@ -667,11 +671,9 @@ class Job:
             log("stopped")
             self._settle_days(current, "stopped")
             self._publish(parts, names, made, asked, "stopped")
-        except Exception as exc:  # surface any failure to the page
+        except Exception as exc:  # surface the failure, and keep what did render
             self._settle_days(current, "failed")
-            with self.lock:
-                self.error = str(exc)
-                self.state = "error"
+            self._publish(parts, names, made, asked, "error", error=str(exc))
 
     def _trim_work(self, edl: dict, out: Path, timeline: Path) -> None:
         """Write the trimmed timeline, render it, and hand the page the new file."""
@@ -687,10 +689,8 @@ class Job:
         except Cancelled:  # the stop button: nothing new to keep
             log("stopped")
             self._publish([], [], 0, 0, "stopped")
-        except Exception as exc:
-            with self.lock:
-                self.error = str(exc)
-                self.state = "error"
+        except Exception as exc:  # nothing new to keep, but the page says why
+            self._publish([], [], 0, 0, "error", error=str(exc))
 
     def _day(self, day: str | None, state: str) -> None:
         """One day of a sweep changed state; a build that spans weeks names no single day."""
@@ -709,7 +709,7 @@ class Job:
                     self.days[day] = "skipped"
 
     def _publish(self, parts: list[dict], names: list[str], made: int, asked: int,
-                 state: str) -> None:
+                 state: str, error: str | None = None) -> None:
         """Hand the page the montages finished so far, however the run ended."""
         with self.lock:
             self.report = {
@@ -724,8 +724,10 @@ class Job:
             self.output = names[0] if names else None
             self.finished = time.time()
             self.state = state
-            # a stop before anything rendered keeps the build that did render
-            saved = {"report": self.report, "outputs": list(names)} if names else None
+            self.error = error
+            # a stop or a failure keeps the montages that did render; a stop before anything
+            # rendered keeps the build that did
+            saved = {"report": self.report, "outputs": list(names), "state": state} if names else None
             if saved:
                 self.last = saved
         if saved:
@@ -782,7 +784,8 @@ class Job:
             outputs = _output_urls(self.outputs)
             saved = _output_urls(self.last["outputs"]) if self.last else []
             # a saved build whose files have since gone is not a result worth showing
-            last_view = {"report": self.last["report"], "outputs": saved} if saved else None
+            last_view = ({"report": self.last["report"], "outputs": saved,
+                          "state": self.last["state"]} if saved else None)
             progress = None
             if self.total:
                 progress = {"phase": self.phase, "done": self.done, "total": self.total,
@@ -1269,7 +1272,8 @@ function showResult(data, prefix) {
   $("rsummary").textContent = prefix + (asked > made
     ? made + " of " + asked + " montages (footage used up)"
     : made + " montage" + (made > 1 ? "s" : "")) +
-    " \u00b7 " + (r.clips || 0) + " clips \u00b7 " + (r.duration || 0) + "s of video";
+    " \u00b7 " + (r.clips || 0) + " clips \u00b7 " + (r.duration || 0) + "s of video" +
+    (data.state === "done" ? "" : " \u00b7 stopped early");
   const key = (data.outputs || []).join("|");
   if (key === shown) return;  // already on screen: rebuilding the cards would restart it
   shown = key;
@@ -1330,10 +1334,9 @@ function renderStatus(data) {
     timer = setTimeout(poll, 800);
     return;
   }
-  if (data.state === "error") { hideResult(); setState("error: " + data.error); return; }
-  if (data.state === "done" || data.state === "stopped") {
-    setState(data.state);
-    if (!data.output) { hideResult(); return; }  // stopped before anything rendered
+  if (data.state === "error" || data.state === "done" || data.state === "stopped") {
+    setState(data.state === "error" ? "error: " + data.error : data.state);
+    if (!data.output) { hideResult(); return; }  // it rendered nothing to keep
     showResult(data, "");
     return;
   }

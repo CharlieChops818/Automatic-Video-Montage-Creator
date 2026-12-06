@@ -602,6 +602,10 @@ class GuiPageTest(unittest.TestCase):
         self.assertIn("if (data.last)", gui.PAGE)  # the saved record, when nothing just ran
         self.assertIn("last build", gui.PAGE)
 
+    def test_a_run_that_stopped_early_still_draws_what_it_made(self):
+        self.assertIn("stopped early", gui.PAGE)
+        self.assertIn('data.state === "done" ? ""', gui.PAGE)  # the note follows the outcome
+
     def test_each_day_row_carries_the_sweep_state_for_it(self):
         self.assertIn("function paintDays()", gui.PAGE)
         self.assertIn('row.className = "row dayrow"', gui.PAGE)
@@ -1702,10 +1706,22 @@ class LastBuildTest(unittest.TestCase):
             record.write_text(junk)
             self.assertIsNone(gui._read_last(), junk)
 
-    def test_only_the_two_fields_the_page_draws_are_kept(self):
+    def test_only_the_fields_the_page_draws_are_kept(self):
         (self.folder / "last.json").write_text(
-            '{"report": {"clips": 2}, "outputs": ["a.mp4", 7], "finished": 12}')
-        self.assertEqual(gui._read_last(), {"report": {"clips": 2}, "outputs": ["a.mp4"]})
+            '{"report": {"clips": 2}, "outputs": ["a.mp4", 7], "finished": 12, "state": "error"}')
+        self.assertEqual(gui._read_last(), {"report": {"clips": 2}, "outputs": ["a.mp4"],
+                                            "state": "error"})
+
+    def test_a_record_kept_before_the_outcome_was_is_drawn_as_finished(self):
+        (self.folder / "last.json").write_text('{"report": {"clips": 2}, "outputs": ["a.mp4"]}')
+        self.assertEqual(gui._read_last()["state"], "done")
+
+    def test_a_failed_run_keeps_what_it_made_and_says_it_stopped_early(self):
+        job = self.publish(state="error")
+        last = job.snapshot()["last"]
+        self.assertEqual(len(last["outputs"]), 1)
+        self.assertEqual(last["state"], "error")
+        self.assertEqual(gui._read_last()["state"], "error")
 
 
 class DaySweepTest(unittest.TestCase):
@@ -1756,7 +1772,10 @@ class DaySweepTest(unittest.TestCase):
         self.assertEqual(job.snapshot()["days"], {"2025-11-03": "done",
                                                    "2025-11-04": "failed",
                                                    "2025-11-05": "skipped"})
-        self.assertEqual(job.snapshot()["state"], "error")
+        # the montage the first day finished is on disk, so it is still a result to show
+        self.assertEqual([p["label"] for p in job.snapshot()["report"]["parts"]],
+                         ["2025-11-03"])
+        self.assertEqual(job.snapshot()["error"], "encoder died")
 
     def test_a_stopped_sweep_says_so_on_the_day_it_was_on(self):
         job, jobs = self.days("2025-11-03", "2025-11-04")
