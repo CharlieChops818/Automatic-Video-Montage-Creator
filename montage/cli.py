@@ -150,7 +150,7 @@ def _day(args) -> int:
     _print_plan(picks)
     cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
            "per_source": args.per_source, "montages": args.montages,
-           **pick.shape_for(args.orientation)}
+           "chrono": True, **pick.shape_for(args.orientation)}
     label = library.span(p["day"] for p in picks) or library.parse_day(args.date)
     out = Path(args.out) if args.out else VIDEO_DIR / f"{label}_day.mp4"
     _build(picks, cfg, args, out)
@@ -173,7 +173,7 @@ def _month(args) -> int:
         _print_plan(picks)
         cfg = {"target": args.target or len(picks) * pick.SECONDS_PER_VIDEO,
                "per_source": args.per_source, "montages": args.montages,
-               **pick.shape_for(orientation)}
+               "chrono": True, **pick.shape_for(orientation)}
         if args.out and not args.split_orientation:
             out = Path(args.out)
         else:

@@ -3,18 +3,19 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent, library, pick
+from . import agent, edl as edlmod, library, pick, render as rendermod
 from .probe import VIDEO_EXT
-from .util import (FFMPEG, FFPROBE, JSON_DIR, VIDEO_DIR, Cancelled, cancel,
-                    cancel_clear, have, log, set_log_sink)
+from .util import (CACHE_DIR, FFMPEG, FFPROBE, JSON_DIR, VIDEO_DIR, Cancelled, cancel,
+                    cancel_clear, have, key as hashkey, log, run, set_log_sink)
 BINARIES = (FFMPEG, FFPROBE)  # honours MONTAGE_FFMPEG / MONTAGE_FFPROBE
 STARTED = time.time()  # when this process imported the pipeline: later edits are not live
 PACKAGE = Path(__file__).parent
@@ -182,20 +183,10 @@ def _pick_videos() -> list[str]:
     return [str(p) for p in chosen or [] if Path(str(p)).suffix.lower() in VIDEO_EXT]
 
 
-def _pick_folders() -> list[str]:
-    """The folder dialog again and again, so one trip can collect several folders."""
-    def run(dialog):
-        chosen: list[str] = []
-        while True:
-            picked = dialog.askdirectory(
-                title="Choose a folder of videos" if not chosen
-                else f"Add another folder ({len(chosen)} chosen) - Cancel when done")
-            if not picked:
-                return chosen
-            folder = str(Path(picked).resolve())
-            if folder not in chosen:
-                chosen.append(folder)
-    return _dialog(run)
+def _pick_folder() -> str | None:
+    """Explorer's folder dialog, opened once: one folder per click."""
+    picked = _dialog(lambda d: d.askdirectory(title="Choose a folder of videos"))
+    return str(Path(picked).resolve()) if picked else None
 
 
 def job_config(payload: dict) -> tuple[list[str], dict, str | None]:
@@ -310,7 +301,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
                      "fit": fit}
         cfg = {"target": target or len(picks) * pick.SECONDS_PER_VIDEO,
                "per_source": per_source, "montages": _int(payload.get("montages"), 1, 1, 6),
-               **shape}
+               "chrono": True, **shape}
         suffix = orientation if split else ("day" if mode == "day" else "spread")
         span = library.span(p["day"] for p in picks) or stem
         out = VIDEO_DIR / f"{span}_{suffix}.mp4"
@@ -321,6 +312,132 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
     if not jobs:
         raise ValueError(f"nothing to build for {payload.get('date') or payload.get('month')}")
     return jobs, music
+
+
+def _cached_pool(roots: list[str]) -> list[Path]:
+    """Files under these folders whose windows are saved, with one long enough to cut."""
+    found: dict[str, Path] = {}
+    for root in roots:
+        for path in _walk_videos(Path(root).resolve()):
+            if str(path) in found or library.excluded(path):
+                continue
+            windows = agent.cached_windows(path, window_max=pick.RANDOM_WINDOW)
+            if windows and any(float(w.get("dur") or 0) >= pick.RANDOM_CLIP_SECONDS
+                               for w in windows):
+                found[str(path)] = path
+    return sorted(found.values(), key=str)
+
+
+def random_config(payload: dict) -> tuple[list[dict], str | None]:
+    """Ten files drawn at random from those already scanned: six seconds from each.
+
+    Nothing is analyzed: every file offered here has its windows in the cache, so a press is
+    a draw, a short selection pass and a render. The draw is fresh every time -- ``seed``
+    exists for tests to pin it, not for the page.
+    """
+    roots = _check_roots(payload.get("roots") or payload.get("root") or "")
+    music = payload.get("music") or None
+    if music:
+        music = str(Path(music).expanduser().resolve())
+        if not Path(music).is_file():
+            raise ValueError(f"music file not found: {music}")
+
+    pool = _cached_pool(roots)
+    if len(pool) < pick.RANDOM_VIDEOS:
+        raise ValueError(f"{len(pool)} video(s) in {', '.join(roots)} have signals scanned; "
+                         f"a random montage needs {pick.RANDOM_VIDEOS} - build over them once")
+    seed = payload.get("seed")
+    rng = random.Random(int(seed)) if seed not in (None, "") else random.Random()
+    picks = rng.sample(pool, pick.RANDOM_VIDEOS)
+
+    shape = pick.shape_for("any")
+    if payload.get("width") or payload.get("height"):
+        fit = payload.get("fit") if payload.get("fit") in ("pad", "fill") else shape["fit"]
+        shape = {"width": _int(payload.get("width"), shape["width"], 240, 4096),
+                 "height": _int(payload.get("height"), shape["height"], 240, 4096),
+                 "fit": fit}
+    cfg = {"target": pick.RANDOM_VIDEOS * pick.RANDOM_CLIP_SECONDS, "per_source": 1,
+           "min_dur": pick.RANDOM_CLIP_SECONDS, "max_dur": pick.RANDOM_CLIP_SECONDS,
+           "tol": 0.0, "window_max": pick.RANDOM_WINDOW, "montages": 1, "chrono": False,
+           "strict_window": True,  # a cut may use a shorter window, never run past it
+           **shape}
+    base = time.strftime("random_%Y%m%d-%H%M%S")
+    stem, number = base, 2
+    while ((VIDEO_DIR / f"{stem}.mp4").exists()
+           or (JSON_DIR / f"{stem}.edl.json").exists()):
+        stem, number = f"{base}_{number}", number + 1  # a press is a new file, never a rewrite
+    return [{"sources": [str(p) for p in picks], "cfg": cfg,
+             "out": VIDEO_DIR / f"{stem}.mp4", "timeline": JSON_DIR / f"{stem}.edl.json",
+             "asr": False, "laugh": False,
+             "label": f"random ({len(picks)} file(s))"}], music
+
+
+def _edl_file(name: str) -> Path:
+    """The timeline a page named: only its file name is used, and it must be in montage_out/json.
+
+    The page hands over the path it was given, Windows separators and all, so this takes the
+    last part of it and looks in one folder -- a name can never point anywhere else.
+    """
+    leaf = Path(str(name or "").replace("\\", "/")).name
+    path = (JSON_DIR / leaf).resolve()
+    if not leaf or path.parent != JSON_DIR.resolve() or not path.is_file():
+        raise ValueError(f"no timeline named {name}")
+    return path
+
+
+def clips_view(name: str) -> dict:
+    """One finished timeline as the trim editor wants it: a numbered row per clip."""
+    path = _edl_file(name)
+    edl = edlmod.load(path)
+    clips = edl.get("clips") or []
+    if not clips:
+        raise ValueError(f"{name} has no clips")
+    return {"edl": path.name, "duration": edlmod.duration(edl),
+            "clips": [{"id": c["id"], "index": i + 1, "name": Path(c["src"]).name,
+                       "in": c["in"], "dur": c["dur"],
+                       "thumb": f"/thumb/{path.name}/{c['id']}.jpg"}
+                      for i, c in enumerate(clips)]}
+
+
+def trim_config(name: str, drop) -> tuple[dict, Path, Path]:
+    """A finished timeline minus the ticked clips, as a new montage that never overwrites."""
+    source = _edl_file(name)
+    edl = edlmod.load(source)
+    clips = edl.get("clips") or []
+    dropped = {str(item) for item in drop or ()}
+    if not dropped:
+        raise ValueError("tick at least one clip to drop")
+    kept = [dict(clip) for clip in clips if clip["id"] not in dropped]
+    if not kept:
+        raise ValueError("every clip was ticked; keep at least one")
+    for index, clip in enumerate(kept):
+        clip["id"] = f"c{index:02d}"
+    stem = source.name.removesuffix(".edl.json")
+    number = 2
+    while ((VIDEO_DIR / f"{stem}_v{number}.mp4").exists()
+           or (JSON_DIR / f"{stem}_v{number}.edl.json").exists()):
+        number += 1  # every rebuild is its own file: the earlier cuts stay untouched
+    out = VIDEO_DIR / f"{stem}_v{number}.mp4"
+    timeline = JSON_DIR / f"{stem}_v{number}.edl.json"
+    meta = dict(edl.get("meta") or {})
+    meta["trimmed"] = f"dropped {len(clips) - len(kept)} clip(s) from {source.name}"
+    return {**edl, "clips": kept, "meta": meta}, out, timeline
+
+
+def _thumb(edl_name: str, clip_id: str) -> Path:
+    """One frame from a clip of a timeline, cached so a rebuild does not re-extract it."""
+    clip = next((c for c in edlmod.load(_edl_file(edl_name)).get("clips") or []
+                 if c["id"] == clip_id), None)
+    if clip is None:
+        raise ValueError(f"no clip {clip_id} in {edl_name}")
+    folder = CACHE_DIR / "thumbs"
+    out = folder / f"{hashkey('thumb1', clip['src'], clip['in'])}.jpg"
+    if not out.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        run([FFMPEG, "-v", "error", "-y", "-ss", f"{max(0.0, float(clip['in'])):.3f}",
+             "-i", clip["src"], "-frames:v", "1", "-vf", "scale=160:-2",
+             "-q:v", "4", str(out)])
+    return out
 
 
 class Job:
@@ -355,6 +472,19 @@ class Job:
             self.eta, self.round = None, (0, 0)
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
+    def start_trim(self, edl: dict, out: Path, timeline: Path) -> None:
+        """Render a timeline with clips removed through the same pane, as its own job."""
+        cancel_clear()
+        with self.lock:
+            self.state, self.lines = "running", []
+            self.report = self.error = self.output = None
+            self.outputs = []
+            self.job_started, self.finished = time.time(), None
+            self.phase, self.done, self.total = "", 0, 0
+            self.eta, self.round = None, (0, 0)
+        threading.Thread(target=self._trim_work, args=(edl, out, timeline),
+                         daemon=True).start()
+
     def _work(self, jobs: list[dict], music: str | None) -> None:
         parts: list[dict] = []
         names: list[str] = []
@@ -380,7 +510,7 @@ class Job:
                                   "montage": sub.get("montage", index + 1),
                                   "of": report.get("requested", 1),
                                   "clips": sub["clips"], "duration": sub["duration"],
-                                  "target": sub["target"],
+                                  "target": sub["target"], "edl": sub.get("edl"),
                                   "output": (Path(str(produced[index])).name
                                              if len(produced) > index else None)})
             self._publish(parts, names, made, asked, "done")
@@ -388,6 +518,25 @@ class Job:
             log("stopped")
             self._publish(parts, names, made, asked, "stopped")
         except Exception as exc:  # surface any failure to the page
+            with self.lock:
+                self.error = str(exc)
+                self.state = "error"
+
+    def _trim_work(self, edl: dict, out: Path, timeline: Path) -> None:
+        """Write the trimmed timeline, render it, and hand the page the new file."""
+        try:
+            log(f"--- {len(edl['clips'])} clip(s) with the ticked ones dropped")
+            path = edlmod.save(edl, timeline)
+            output = rendermod.render(edl, out)
+            part = {"label": "trimmed", "montage": 1, "of": 1,
+                    "clips": len(edl["clips"]), "duration": edlmod.duration(edl),
+                    "target": float(edl.get("target") or 0.0),
+                    "output": Path(str(output)).name, "edl": str(path)}
+            self._publish([part], [part["output"]], 1, 1, "done")
+        except Cancelled:  # the stop button: nothing new to keep
+            log("stopped")
+            self._publish([], [], 0, 0, "stopped")
+        except Exception as exc:
             with self.lock:
                 self.error = str(exc)
                 self.state = "error"
@@ -506,6 +655,19 @@ PAGE = """<!doctype html>
     font-size:13px; }
   #sel { max-height:190px; overflow-y:auto; }
   #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:1px 0; }
+  .editor { margin-top:10px; }
+  .cliplist { max-height:330px; overflow:auto; margin:8px 0; }
+  .cliprow { display:grid; grid-template-columns:auto 96px 40px minmax(0,1fr) auto;
+    gap:8px; align-items:center; padding:3px 0; cursor:pointer; }
+  .cliprow img { width:96px; height:54px; object-fit:cover; border-radius:4px; background:#8882; }
+  .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* the month's days, with its Spread button beside them instead of below */
+  .dates { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px;
+    align-items:start; }
+  @media (max-width:620px) {  /* a narrow window: the button above the days, never below */
+    .dates { grid-template-columns:minmax(0,1fr); }
+    #spread { order:-1; }
+  }
 </style></head><body>
 <h1>Montage</h1>
 <div id="stale" class="warn" style="display:none"></div>
@@ -532,7 +694,7 @@ PAGE = """<!doctype html>
     <span id="orientationinfo" class="muted"></span>
   </div>
   <div id="dirs" class="list"></div>
-  <div id="videos" class="list"></div>
+  <div id="filelist" class="list"></div>
   <div class="row" style="margin-top:10px">
     <button onclick="addAll()">Add all shown</button>
     <button onclick="clearSel()">Clear</button>
@@ -546,12 +708,15 @@ PAGE = """<!doctype html>
     <input id="libroot" type="text" style="flex:1;min-width:300px" placeholder="folders to scan for dates (semicolon separated)">
     <button onclick="scanLibrary()">Scan library</button>
   </div>
-  <div class="muted" style="margin-top:6px">Days with more than 5 videos are marked day-ready. Spread picks 5-20 files across the month.</div>
+  <div class="muted" style="margin-top:6px">Days with more than 5 videos are marked day-ready. Spread picks 5-31 files across the month.</div>
   <div id="months" class="list"></div>
-  <div id="days" class="list"></div>
+  <div class="dates">
+    <div id="days" class="list"></div>
+    <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
+  </div>
   <div class="row" style="margin-top:10px">
     <label><input id="maxclips" type="number" value="10" min="1" max="40" style="width:56px"> clips/day</label>
-    <label><input id="videos" type="number" value="8" min="5" max="20" style="width:56px"> videos/month</label>
+    <label><input id="videos" type="number" value="8" min="5" max="31" style="width:56px"> videos/month</label>
     <label class="muted"><input id="split" type="checkbox"> split vertical / horizontal</label>
     <span id="planinfo" class="muted"></span>
   </div>
@@ -577,6 +742,7 @@ PAGE = """<!doctype html>
   </div>
   <div class="row" style="margin-top:12px">
     <button id="run" class="primary" onclick="start()">Build montage</button>
+    <button onclick="randomBuild()" title="10 random videos that already have signals scanned: 6 seconds from each, 60 seconds in all">Random montage</button>
     <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
     <span id="state" class="muted">ready</span>
     <span id="timer" class="muted"></span>
@@ -647,7 +813,7 @@ async function scan(target) {
 }
 
 function renderVideos() {
-  const el = $("videos");
+  const el = $("filelist");
   el.textContent = "";
   if (!cur.videos.length) {
     const none = document.createElement("div");
@@ -829,9 +995,92 @@ function renderStatus(data) {
       const a = document.createElement("a");
       a.href = url; a.download = ""; a.textContent = "download " + name;
       card.append(head, meta, v, a);
+      const edit = document.createElement("button");
+      edit.textContent = "Edit clips\u2026";
+      edit.title = "drop clips that do not fit and render a new file";
+      edit.style.marginTop = "8px";
+      edit.onclick = () => toggleEditor(part.edl || "", card);
+      card.append(edit);
       box.append(card);
     });
   } else { setState("ready"); }
+}
+
+// A finished montage's clips: tick what does not fit, rebuild as a new file.
+async function toggleEditor(edl, card) {
+  const open = card.querySelector(".editor");
+  if (open) { open.hidden = !open.hidden; return; }
+  if (!edl) { setState("this montage has no timeline to edit"); return; }
+  const box = document.createElement("div");
+  box.className = "editor";
+  box.textContent = "loading clips\u2026";
+  card.append(box);
+  let data;
+  try {
+    const res = await fetch("/api/clips?edl=" + encodeURIComponent(edl));
+    data = await res.json();
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  } catch (err) {
+    box.textContent = "could not read the timeline: " + err.message;
+    return;
+  }
+  box.textContent = "";
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.textContent = "Tick the clips that do not fit the story, then rebuild. " +
+    "The new montage is written as a new file; the original stays.";
+  const list = document.createElement("div");
+  list.className = "cliplist";
+  const foot = document.createElement("div");
+  foot.className = "row";
+  const count = document.createElement("span");
+  count.className = "muted";
+  const rebuild = document.createElement("button");
+  rebuild.className = "primary";
+  rebuild.textContent = "Rebuild without ticked clips";
+  const drops = new Set();
+  const sync = () => {
+    count.textContent = drops.size
+      ? drops.size + " of " + data.clips.length + " clip(s) ticked"
+      : "nothing ticked yet";
+    rebuild.disabled = !drops.size;
+  };
+  data.clips.forEach((clip) => {
+    const row = document.createElement("label");
+    row.className = "cliprow";
+    const tick = document.createElement("input");
+    tick.type = "checkbox";
+    tick.onchange = () => {
+      if (tick.checked) drops.add(clip.id); else drops.delete(clip.id);
+      sync();
+    };
+    const img = document.createElement("img");
+    img.src = clip.thumb; img.alt = ""; img.loading = "lazy";
+    const pos = document.createElement("span");
+    pos.textContent = "#" + clip.index;
+    const nm = document.createElement("span");
+    nm.className = "cname"; nm.textContent = clip.name; nm.title = clip.name;
+    const when = document.createElement("span");
+    when.className = "muted";
+    when.textContent = clock(clip.in) + " \u00b7 " + clip.dur.toFixed(1) + "s";
+    row.append(tick, img, pos, nm, when);
+    list.append(row);
+  });
+  rebuild.onclick = async () => {
+    rebuild.disabled = true;
+    setState("starting the new cut\u2026");
+    try {
+      await post("/api/trim", { edl: data.edl, drop: [...drops] });
+      $("run").disabled = true;
+      poll();
+    } catch (err) {
+      setState("error: " + err.message);
+      rebuild.disabled = false;
+    }
+  };
+  sync();
+  foot.append(count, rebuild);
+  box.append(head, list, foot);
 }
 
 async function checkEnv() {
@@ -967,7 +1216,9 @@ function renderMonths() {
 function renderDays() {
   const el = $("days");
   el.textContent = "";
+  $("spread").hidden = !lib.month;  // no month scanned, nothing to spread
   if (!lib.month) return;
+  $("spread").textContent = "Spread across " + lib.month;
   const head = document.createElement("div");
   head.className = "muted";
   head.textContent = lib.month + " - " + lib.days.length + " day(s) with footage";
@@ -985,14 +1236,6 @@ function renderDays() {
     row.append(btn, text);
     el.append(row);
   });
-  const spread = document.createElement("div");
-  spread.className = "row"; spread.style.marginTop = "8px";
-  const build = document.createElement("button");
-  build.className = "primary";
-  build.textContent = "Spread across " + lib.month;
-  build.onclick = () => buildDate("month");
-  spread.append(build);
-  el.append(spread);
 }
 
 async function buildDate(mode, day) {
@@ -1009,6 +1252,14 @@ async function buildDate(mode, day) {
     montages: Number($("montages").value), asr: $("asr").checked, laugh: $("laugh").checked,
   };
   runBuild(payload);
+}
+
+// Ten random files with scanned signals, six seconds each: one press, one new cut.
+async function randomBuild() {
+  const [size, fit] = $("orient").value.split(":");
+  const [width, height] = size.split("x").map(Number);
+  runBuild({ mode: "random", roots: [$("libroot").value.trim() || $("path").value.trim()],
+    width, height, fit, music: $("music").value.trim() });
 }
 
 document.addEventListener("input", saveInputs);
@@ -1046,12 +1297,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(listing(query.get("path", [""])[0], deep,
                                           query.get("orientation", ["any"])[0]))
             if url.path == "/api/browse-folder":
-                return self._json({"paths": _pick_folders()})
+                folder = _pick_folder()
+                return self._json({"paths": [folder] if folder else []})
             if url.path == "/api/library":
                 query = parse_qs(url.query)
                 return self._json(library_view(query.get("path", [""])[0],
                                                query.get("month", [None])[0],
                                                query.get("orientation", ["any"])[0]))
+            if url.path == "/api/clips":
+                query = parse_qs(url.query)
+                return self._json(clips_view(unquote(query.get("edl", [""])[0])))
+            if url.path.startswith("/thumb/"):
+                parts = url.path.split("/")
+                if len(parts) == 4 and parts[3].endswith(".jpg"):
+                    image = _thumb(unquote(parts[2]), unquote(parts[3][:-4]))
+                    return self._body(image.read_bytes(), "image/jpeg")
             if url.path == "/api/status":
                 return self._json(JOB.snapshot())
             if url.path == "/api/browse":
@@ -1072,13 +1332,23 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/stop":
             return self._json({"stopping": JOB.stop()})
+        if path == "/api/trim":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                return self._json({"error": "request body is not JSON"}, 400)
+            return self._post_trim(payload)
         if path != "/api/run":
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length) or b"{}")
-            if (payload.get("mode") or "files").lower() in ("day", "month"):
+            mode = (payload.get("mode") or "files").lower()
+            if mode in ("day", "month"):
                 jobs, music = date_config(payload)
+            elif mode == "random":
+                jobs, music = random_config(payload)
             else:
                 sources, cfg, music = job_config(payload)
                 span = library.span_of(sources) or "montage"
@@ -1095,6 +1365,20 @@ class Handler(BaseHTTPRequestHandler):
         JSON_DIR.mkdir(parents=True, exist_ok=True)
         JOB.start(jobs, music)
         self._json({"state": "running"})
+
+    def _post_trim(self, payload: dict) -> None:
+        """Re-render one finished timeline without the clips the page ticked."""
+        try:
+            edl, out, timeline = trim_config(payload.get("edl") or "",
+                                             payload.get("drop") or [])
+        except (ValueError, OSError) as exc:
+            return self._json({"error": str(exc)}, 400)
+        if JOB.busy():
+            return self._json({"error": "a build is already running"}, 409)
+        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+        JSON_DIR.mkdir(parents=True, exist_ok=True)
+        JOB.start_trim(edl, out, timeline)
+        self._json({"state": "running", "output": out.name})
 
     def _json(self, payload: dict, status: int = 200) -> None:
         self._body(json.dumps(payload).encode(), "application/json", status)

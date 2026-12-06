@@ -86,9 +86,13 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 * **Day mode** uses one day's footage and refuses a day with fewer than 5 videos unless
   `--force`. Picks rotate through capture hours, so ten clips from a 36-clip day come from
   across the day rather than one burst.
-* **Month mode** deals 5-20 picks (`--videos`, default 8) across the month's shooting days: one
+* **Month mode** deals 5-31 picks (`--videos`, default 8) across the month's shooting days: one
   per day before any day gets a second, the rest to the days with the most footage. `--seed`
   makes a plan reproducible. `--target` defaults to 5s per chosen file.
+* **Capture order** -- after selection, day and month builds sort the chosen seconds by when
+  they were shot (the file's place in the plan, then the moment inside it) before the timeline
+  is written, so the cut plays the day, or the month's days, in sequence. A hand-picked
+  *Build montage* keeps the energy arc.
 * **Orientation** comes from displayed dimensions -- portrait clips are often coded 1920x1080
   with a -90 rotation, so width and height are swapped for quarter turns. `--orientation
   vertical|horizontal` filters; `--split-orientation` writes `2026-11_vertical.mp4` and
@@ -142,6 +146,18 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 In the browser GUI the picker gains *Choose folder...* / *Select entire folder* and an
 orientation filter, and a Dates panel lists months and days with counts, a *Day montage* button
 per day and *Spread across month*.
+
+A finished montage has an *Edit clips...* panel: one row per cut, with a thumbnail, its source
+file and position, and a tick box. Ticking the cuts that do not fit the story and pressing
+*Rebuild without ticked clips* writes a new file -- `<name>_v2.mp4`, then `_v3`, and so on -- beside
+its own timeline, so the earlier cut is never overwritten. Thumbnails are cached in
+`cache/thumbs/`.
+
+*Random montage* (beside *Build montage*) draws ten files at random from those the folder has
+already had signals scanned for, takes six seconds from each and renders 60 s as
+`random_<YYYYMMDD-HHMMSS>.mp4`. Pressing it again draws a new ten. Nothing is analyzed -- the
+windows come from the cache -- so it starts straight away, and it says how many scanned files
+are in scope when there are fewer than ten.
 
 ## How it decides
 

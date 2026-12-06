@@ -20,7 +20,7 @@ WORKERS = max(1, min(4, os.cpu_count() or 1))
 DEFAULTS = {
     "target": 45.0, "min_dur": 2.0, "max_dur": 8.0, "per_source": 2, "tol": 0.2,
     "width": 1920, "height": 1080, "fps": 30, "fit": "pad", "arc": True,
-    "montages": 1,
+    "chrono": False, "montages": 1,
 }
 
 
@@ -113,6 +113,23 @@ def _cached_events(cache, manifest: dict, kind: str, key: str, compute) -> list[
     return items
 
 
+def cached_windows(path, cache=None, use_asr: bool = False, use_laugh: bool = False,
+                   threshold: float = 0.25, window_max: float = 8.0) -> list[dict] | None:
+    """The windows this cache already holds for one file, or ``None`` -- no probe, no decode.
+
+    A build asks this for each candidate file, so it reads the saved probe manifest rather
+    than calling :func:`probe.probe`, and only answers when the saved windows were cut with
+    exactly these scan settings (they are the key, see :func:`_windows_name`).
+    """
+    manifest = probe.saved(path, cache)
+    if not manifest:
+        return None
+    cache_key = hashkey("v2", use_asr, use_laugh, threshold, window_max,
+                        manifest["duration"])
+    saved = _cached_windows(cache, manifest, cache_key)
+    return saved["windows"] if saved else None
+
+
 def _analyze_file(path, cache, use_asr, use_laugh, threshold,
                   window_max) -> tuple[list[dict], dict, bool]:
     """One file: probe, reuse its scans -- or decode once, score, and cache both halves.
@@ -189,7 +206,10 @@ def analyze(sources, cache=None, use_asr: bool = False, use_laugh: bool = False,
 def plan(windows: list[dict], cfg: dict) -> list[dict]:
     scored = score.score_windows(windows)
     clips = selection.select(scored, cfg["target"], cfg["min_dur"], cfg["max_dur"],
-                             cfg["per_source"], cfg["tol"])
+                             cfg["per_source"], cfg["tol"],
+                             strict_window=bool(cfg.get("strict_window")))
+    if cfg.get("chrono"):  # a date build is put in capture order in run(), not by arc
+        return clips
     return selection.order_arc(clips) if cfg["arc"] else clips
 
 
@@ -241,7 +261,9 @@ def run(sources, cfg: dict | None = None, goal: str | None = None,
     targets = [str(s) for s in _targets(sources)]
 
     check_cancel()
-    window_max = min(12.0, max(4.0, cfg["max_dur"]))
+    # ``window_max`` is separate from the clip length so a cut can take six seconds out of
+    # windows scanned at eight, which is the slot the ordinary builds already filled.
+    window_max = float(cfg.get("window_max") or min(12.0, max(4.0, cfg["max_dur"])))
     windows, words = analyze(targets, cache, use_asr, use_laugh, window_max=window_max)
     check_cancel()
     rounds = max(1, min(6, int(cfg.get("montages") or 1)))
@@ -258,6 +280,8 @@ def run(sources, cfg: dict | None = None, goal: str | None = None,
             break
         if words:
             clips = selection.snap_words(clips, words)
+        if round_cfg.get("chrono"):
+            clips = selection.order_chrono(clips, targets)
 
         edl = edlmod.build(clips, round_cfg["target"], music,
                            render_opts={k: round_cfg[k]

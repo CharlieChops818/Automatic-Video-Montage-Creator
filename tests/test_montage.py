@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,6 +86,20 @@ class SelectionTest(unittest.TestCase):
                 self.assertFalse(clip["in"] < other["out"] and other["in"] < clip["out"])
             by_src[clip["src"]].append(clip)
 
+    def test_a_strict_window_cut_never_runs_past_its_window(self):
+        windows = [  # the short window scores best: without strict it would be cut anyway
+            {"src": "a.mp4", "start": 2.0, "end": 5.0, "dur": 3.0, "score": 0.9},
+            {"src": "b.mp4", "start": 10.0, "end": 10.5, "dur": 0.5, "score": 0.5},
+            {"src": "c.mp4", "start": 0.0, "end": 8.0, "dur": 8.0, "score": 0.8},
+        ]
+        clips = selection.select(windows, target=12.0, min_dur=6.0, max_dur=6.0,
+                                 per_source=1, tol=0.0, strict_window=True)
+        self.assertEqual([c["src"] for c in clips], ["c.mp4"])
+        self.assertEqual((clips[0]["in"], clips[0]["out"]), (1.0, 7.0))  # centred, inside
+        loose = selection.select(windows, target=12.0, min_dur=6.0, max_dur=6.0,
+                                 per_source=1, tol=0.0)  # the ordinary build is unchanged
+        self.assertIn(6.0, [c["dur"] for c in loose])
+
     def test_exclude_used_drops_windows_already_cut(self):
         windows = _windows(4, ("a.mp4",))
         left = selection.exclude_used(windows, [{"src": "a.mp4", "in": 0.0, "out": 6.0}])
@@ -95,6 +110,33 @@ class SelectionTest(unittest.TestCase):
         out = selection.order_arc([{"score": s} for s in (0.1, 0.9, 0.4, 0.5, 0.3)])
         self.assertAlmostEqual(out[2]["score"], 0.9)
         self.assertNotAlmostEqual(out[-1]["score"], 0.9)
+
+    def test_chrono_puts_the_earliest_source_and_moment_first(self):
+        clips = [{"src": "b.mp4", "in": 5.0}, {"src": "a.mp4", "in": 1.5},
+                 {"src": "a.mp4", "in": 0.5}]
+        ordered = selection.order_chrono(clips, ["a.mp4", "b.mp4"])
+        self.assertEqual([(c["src"], c["in"]) for c in ordered],
+                         [("a.mp4", 0.5), ("a.mp4", 1.5), ("b.mp4", 5.0)])
+
+    def test_chrono_keeps_an_unlisted_source_last(self):
+        clips = [{"src": "z.mp4", "in": 0.0}, {"src": "a.mp4", "in": 9.0}]
+        self.assertEqual([c["src"] for c in selection.order_chrono(clips, ["a.mp4"])],
+                         ["a.mp4", "z.mp4"])
+
+
+class ChronoOrderTest(unittest.TestCase):
+    def test_a_date_build_keeps_the_capture_order_after_selection(self):
+        windows = _windows(9, ("b.mp4", "a.mp4"))  # files were passed a then b
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(agent, "analyze", return_value=(windows, {})):
+            agent.run(["a.mp4", "b.mp4"],
+                      cfg={"target": 30.0, "per_source": 3, "chrono": True},
+                      out=Path(td) / "out.mp4", timeline=Path(td) / "edl.json",
+                      do_render=False)
+            edl = edlmod.load(Path(td) / "edl.json")
+        srcs = [c["src"] for c in edl["clips"]]
+        self.assertEqual(set(srcs), {"a.mp4", "b.mp4"})
+        self.assertEqual(srcs, sorted(srcs, key=["a.mp4", "b.mp4"].index))
 
 
 class EdlTest(unittest.TestCase):
@@ -502,6 +544,10 @@ class PickTest(unittest.TestCase):
         self.assertEqual(sum(1 for p in heavier if p["day"] == "2026-11-04"), 3)
         self.assertEqual(sum(1 for p in heavier if p["day"] == "2026-11-01"), 2)
 
+    def test_month_mode_accepts_the_raised_cap(self):
+        entries = self._month({"2026-11-01": 16, "2026-11-02": 16})
+        self.assertEqual(len(pick.month_spread(entries, "2026-11", videos=31)), 31)
+
     def test_month_mode_is_reproducible_and_orientation_aware(self):
         entries = (self._month({"2026-11-01": 6, "2026-11-02": 6})
                    + self._month({"2026-11-01": 6, "2026-11-02": 6}, "vertical"))
@@ -513,7 +559,7 @@ class PickTest(unittest.TestCase):
 
     def test_month_mode_rejects_counts_outside_the_range(self):
         entries = self._month({"2026-11-01": 6, "2026-11-02": 6})
-        for videos in (4, 21):
+        for videos in (4, 32):
             with self.subTest(videos=videos), self.assertRaises(ValueError):
                 pick.month_spread(entries, "2026-11", videos=videos)
         with self.assertRaises(ValueError):
@@ -526,26 +572,98 @@ class PickTest(unittest.TestCase):
                          {"width": 1920, "height": 1080, "fit": "pad"})
 
 
+class GuiPageTest(unittest.TestCase):
+    def test_page_has_unique_element_ids(self):
+        ids = re.findall(r'\bid="([^"]+)"', gui.PAGE)
+        repeated = sorted({i for i in ids if ids.count(i) > 1})
+        self.assertEqual(repeated, [])  # duplicate ids made $("videos") read the file list
+
+
+class TrimTest(unittest.TestCase):
+    def _timeline(self, folder: Path, name: str = "2020-05_spread") -> str:
+        src = folder / "a.mp4"
+        src.write_bytes(b"x")
+        edl = edlmod.build([{"src": str(src), "in": float(i), "out": i + 2.0}
+                            for i in range(5)], 10.0)
+        return edlmod.save(edl, folder / f"{name}.edl.json").name
+
+    def test_clips_view_numbers_rows_and_points_at_thumbnails(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = self._timeline(folder)
+            with mock.patch.object(gui, "JSON_DIR", folder):
+                view = gui.clips_view(name)
+        self.assertEqual([c["index"] for c in view["clips"]], [1, 2, 3, 4, 5])
+        self.assertEqual(view["clips"][0]["id"], "c00")
+        self.assertEqual(view["clips"][0]["thumb"], f"/thumb/{name}/c00.jpg")
+
+    def test_trim_renumbers_drops_and_writes_a_new_v2_pair(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = self._timeline(folder)
+            with mock.patch.object(gui, "JSON_DIR", folder), \
+                    mock.patch.object(gui, "VIDEO_DIR", folder):
+                edl, out, timeline = gui.trim_config(name, ["c00", "c03"])
+        self.assertEqual([c["id"] for c in edl["clips"]], ["c00", "c01", "c02"])
+        self.assertEqual([c["in"] for c in edl["clips"]], [1.0, 2.0, 4.0])
+        self.assertEqual(out.name, "2020-05_spread_v2.mp4")
+        self.assertEqual(timeline.name, "2020-05_spread_v2.edl.json")
+        self.assertTrue(edl["meta"]["trimmed"].startswith("dropped 2 clip(s)"))
+
+    def test_each_trim_gets_its_own_number(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = self._timeline(folder)
+            (folder / "2020-05_spread_v2.mp4").write_bytes(b"x")
+            (folder / "2020-05_spread_v2.edl.json").write_text("{}")
+            with mock.patch.object(gui, "JSON_DIR", folder), \
+                    mock.patch.object(gui, "VIDEO_DIR", folder):
+                _, out, _ = gui.trim_config(name, ["c00"])
+        self.assertEqual(out.name, "2020-05_spread_v3.mp4")
+
+    def test_trim_refuses_nothing_ticked_everything_and_foreign_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = self._timeline(folder)
+            with mock.patch.object(gui, "JSON_DIR", folder), \
+                    mock.patch.object(gui, "VIDEO_DIR", folder):
+                with self.assertRaises(ValueError):
+                    gui.trim_config(name, [])
+                with self.assertRaises(ValueError):
+                    gui.trim_config(name, [f"c0{i}" for i in range(5)])
+                with self.assertRaises(ValueError):  # a missing timeline, whatever the path
+                    gui.trim_config("../" + "missing.edl.json", ["c00"])
+                with self.assertRaises(ValueError):
+                    gui.trim_config(str(folder / "missing.edl.json"), ["c00"])
+                # a full Windows path is accepted: only its file name is used
+                self.assertEqual(gui._edl_file(str(folder / name)).name, name)
+
+
 class GuiDatesTest(unittest.TestCase):
-    def test_pick_folders_returns_each_chosen_directory(self):
+    def test_pick_folder_returns_one_directory_and_does_not_reopen(self):
         root = mock.MagicMock()
-        answers = iter([r"C:\videos", r"C:\more", ""])
-        dialog = types.SimpleNamespace(askdirectory=lambda **kw: next(answers))
+        opened = []
+
+        def askdirectory(**kw):
+            opened.append(kw)
+            return r"C:\videos"
+
+        dialog = types.SimpleNamespace(askdirectory=askdirectory)
         fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
         with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
-            folders = gui._pick_folders()
-        self.assertEqual(folders, [str(Path(r"C:\videos").resolve()),
-                                   str(Path(r"C:\more").resolve())])
+            folder = gui._pick_folder()
+        self.assertEqual(folder, str(Path(r"C:\videos").resolve()))
+        self.assertEqual(len(opened), 1)                           # one trip, not a loop
         root.destroy.assert_called()                               # window closed
         self.assertTrue(gui._DIALOG_LOCK.acquire(blocking=False))  # lock released
         gui._DIALOG_LOCK.release()
 
-    def test_pick_folders_reports_a_cancelled_dialog(self):
+    def test_pick_folder_reports_a_cancelled_dialog(self):
         root = mock.MagicMock()
         dialog = types.SimpleNamespace(askdirectory=lambda **kw: "")
         fake = types.SimpleNamespace(Tk=lambda: root, filedialog=dialog)
         with mock.patch.dict(sys.modules, {"tkinter": fake, "tkinter.filedialog": dialog}):
-            self.assertEqual(gui._pick_folders(), [])
+            self.assertIsNone(gui._pick_folder())
 
     def test_roots_accept_several_folders_in_one_field(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
@@ -594,6 +712,7 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(len(jobs[0]["sources"]), 4)
         self.assertEqual(jobs[0]["cfg"]["target"], 20.0)
+        self.assertTrue(jobs[0]["cfg"]["chrono"])
         self.assertTrue(str(jobs[0]["out"]).endswith("2026-11-08_day.mp4"))
 
     def test_date_config_split_writes_one_job_per_orientation(self):
@@ -605,6 +724,7 @@ class GuiDatesTest(unittest.TestCase):
             with mock.patch.object(library.Library, "entries", return_value=entries):
                 jobs, _ = gui.date_config({"mode": "month", "roots": [td], "month": "2026-11",
                                           "videos": 6, "split": True})
+        self.assertTrue(all(job["cfg"]["chrono"] for job in jobs))
         names = [Path(job["out"]).name for job in jobs]
         self.assertEqual(names, ["2026-11_vertical.mp4", "2026-11_horizontal.mp4"])
         self.assertEqual(jobs[0]["cfg"]["height"], 1920)
@@ -639,6 +759,126 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(view["months"][0]["days"], 1)
         self.assertEqual(view["days"][0]["total"], 6)
         self.assertEqual(view["date_sources"]["filename"], 6)
+
+
+class RandomTest(unittest.TestCase):
+    """A random montage: ten files that are already scanned, six seconds from each."""
+
+    def _folder(self, td: str, count: int, dur: float = 6.0):
+        root = Path(td)
+        for i in range(count):
+            (root / f"2026010{i % 9 + 1}_12{i:02d}00.mp4").write_bytes(b"x" * 64)
+
+        def cached(path, **_kw):  # stand-in for agent.cached_windows
+            return [{"src": str(path), "start": 0.0, "end": dur, "dur": dur,
+                     "has_audio": False}]
+        return root, cached
+
+    def test_ten_files_six_seconds_each_in_sixty(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, cached = self._folder(td, 12)
+            with mock.patch.object(gui.agent, "cached_windows", side_effect=cached):
+                jobs, music = gui.random_config({"roots": [td], "seed": 1})
+        self.assertIsNone(music)
+        self.assertEqual(len(jobs), 1)
+        cfg = jobs[0]["cfg"]
+        self.assertEqual(cfg["target"], 60.0)
+        self.assertEqual((cfg["min_dur"], cfg["max_dur"]), (6.0, 6.0))
+        self.assertEqual(cfg["per_source"], 1)
+        self.assertEqual((cfg["tol"], cfg["window_max"]), (0.0, pick.RANDOM_WINDOW))
+        self.assertTrue(cfg["strict_window"])  # a cut may not run past its scan window
+        self.assertEqual(len(jobs[0]["sources"]), pick.RANDOM_VIDEOS)
+        self.assertEqual(len(set(jobs[0]["sources"])), pick.RANDOM_VIDEOS)
+        self.assertTrue(Path(jobs[0]["out"]).name.startswith("random_"))
+        self.assertEqual(Path(jobs[0]["timeline"]).name,
+                         Path(jobs[0]["out"]).name.removesuffix(".mp4") + ".edl.json")
+
+    def test_each_press_draws_a_different_set(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, cached = self._folder(td, 20)
+            with mock.patch.object(gui.agent, "cached_windows", side_effect=cached):
+                first, _ = gui.random_config({"roots": [td], "seed": 1})
+                second, _ = gui.random_config({"roots": [td], "seed": 2})
+        self.assertNotEqual(sorted(first[0]["sources"]), sorted(second[0]["sources"]))
+
+    def test_a_thin_or_short_pool_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, cached = self._folder(td, 9)
+            with mock.patch.object(gui.agent, "cached_windows", side_effect=cached):
+                with self.assertRaises(ValueError):
+                    gui.random_config({"roots": [td]})
+        with tempfile.TemporaryDirectory() as td:  # windows too short to cut six seconds
+            _, short = self._folder(td, 11, dur=3.0)
+            with mock.patch.object(gui.agent, "cached_windows", side_effect=short):
+                with self.assertRaises(ValueError):
+                    gui.random_config({"roots": [td]})
+
+
+class CachedWindowsTest(unittest.TestCase):
+    """One file's saved windows, found without probing or decoding it again."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.clip = self.root / "20260101_120000.mp4"
+        self.clip.write_bytes(b"x" * 32)
+        self.cache = self.root / "cache"
+        self.manifest = {"path": str(self.clip), "key": "clipabcdef012345",
+                         "duration": 20.0, "has_audio": True, "size": 32}
+        util.save(util.json_dir(self.cache) / "probes", util.key(str(self.clip.resolve())),
+                  {"version": probe.CACHE_VERSION, "size": 32,
+                   "mtime": round(self.clip.stat().st_mtime, 3), "manifest": self.manifest})
+        key = util.key("v2", False, False, 0.25, 8.0, self.manifest["duration"])
+        util.save(util.json_dir(self.cache) / "signals", f"{self.manifest['key']}.{key[:8]}",
+                  {"key": key, "windows": [{"start": 0.0, "end": 8.0, "dur": 8.0}],
+                   "words": {}})
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_saved_windows_come_back_for_the_same_scan_settings(self):
+        wins = agent.cached_windows(self.clip, self.cache)
+        self.assertEqual([w["dur"] for w in wins], [8.0])
+        self.assertIsNone(agent.cached_windows(self.clip, self.cache, window_max=6.0))
+
+    def test_a_file_changed_since_it_was_scanned_has_no_cached_windows(self):
+        self.clip.write_bytes(b"y" * 40)
+        self.assertIsNone(agent.cached_windows(self.clip, self.cache))
+
+
+class RandomRunTest(unittest.TestCase):
+    def test_the_plan_drops_a_window_too_short_to_hold_the_clip(self):
+        windows = [{"src": "a.mp4", "start": 0.0, "end": 3.0, "dur": 3.0, "score": 0.9,
+                    "features": {}},
+                   {"src": "b.mp4", "start": 0.0, "end": 8.0, "dur": 8.0, "score": 0.8,
+                    "features": {}}]
+        clips = agent.plan(windows, {**agent.DEFAULTS, "target": 6.0, "min_dur": 6.0,
+                                     "max_dur": 6.0, "per_source": 1, "tol": 0.0,
+                                     "strict_window": True, "arc": False})
+        self.assertEqual([c["src"] for c in clips], ["b.mp4"])
+        self.assertLessEqual(clips[0]["out"], 8.0)
+
+    def test_a_six_second_clip_can_reuse_windows_scanned_at_eight(self):
+        seen = {}
+        window = {"src": "a.mp4", "key": "a.mp4", "start": 0.0, "end": 6.0, "dur": 6.0,
+                  "has_audio": False,
+                  "features": {"peak_db": -20.0, "mean_db": -30.0, "rise": 5.0,
+                               "motion": 2.0}}
+
+        def fake(targets, cache, use_asr, use_laugh, window_max=8.0):
+            seen["window_max"] = window_max
+            return [dict(window)], {}
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(agent, "analyze", side_effect=fake):
+            report = agent.run(["a.mp4"], cfg={"target": 6.0, "min_dur": 6.0, "max_dur": 6.0,
+                                               "per_source": 1, "tol": 0.0,
+                                               "window_max": 8.0},
+                               out=Path(td) / "out.mp4", timeline=Path(td) / "out.edl.json",
+                               do_render=False)
+        self.assertEqual(seen["window_max"], 8.0)
+        self.assertEqual(report["clips"], 1)
+        self.assertEqual(report["duration"], 6.0)
 
 
 class CancelTest(unittest.TestCase):

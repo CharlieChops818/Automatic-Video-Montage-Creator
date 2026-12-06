@@ -12,9 +12,15 @@ from . import library
 from .util import log
 
 MIN_MONTH_VIDEOS = 5
-MAX_MONTH_VIDEOS = 20
+MAX_MONTH_VIDEOS = 31
 WARN_ABOVE = 15
 SECONDS_PER_VIDEO = 5.0
+
+# A random montage: ten files drawn from those already scanned, six seconds from each. The
+# windows come from the cache slot every ordinary build fills (scanned up to eight seconds).
+RANDOM_VIDEOS = 10
+RANDOM_CLIP_SECONDS = 6.0
+RANDOM_WINDOW = 8.0
 
 
 def shape_for(orientation: str) -> dict:

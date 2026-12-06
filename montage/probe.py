@@ -44,6 +44,19 @@ def _cached(cache, path: Path) -> dict | None:
     return None
 
 
+def saved(path: str | Path, cache=None) -> dict | None:
+    """The manifest already on disk for this file, if the file has not changed since.
+
+    No ffprobe and no log line: the GUI asks this for every candidate file before a build,
+    and only files whose saved entry still matches their size and modification time count.
+    """
+    path = Path(path)
+    entry = _cached(cache, path)
+    if entry and (entry.get("size"), entry.get("mtime")) == _stamp(path):
+        return dict(entry["manifest"], path=str(path))
+    return None
+
+
 def _remember(cache, path: Path, stamp, manifest: dict) -> None:
     if not stamp:
         return
