@@ -308,6 +308,7 @@ class Library:
         self.skips = tuple(skips)
         self.workers = max(1, int(workers))
         self.progress = progress  # a caller drawing a bar: (done, total, file name)
+        self.probed = 0  # files this instance had to read; all cached means nothing was
 
     def files(self, roots) -> list[Path]:
         found: list[Path] = []
@@ -358,6 +359,7 @@ class Library:
             else:
                 todo.append(path)
         if todo:
+            self.probed += len(todo)  # the page shows a cached badge when a scan probes none
             log(f"library: probing {len(todo)} of {len(paths)} file(s) for dates and orientation")
             with ThreadPoolExecutor(max_workers=self.workers) as pool:
                 for done, (path, meta) in enumerate(zip(todo, pool.map(_probe_meta, todo)), 1):

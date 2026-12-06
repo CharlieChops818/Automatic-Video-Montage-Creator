@@ -580,6 +580,22 @@ class GuiPageTest(unittest.TestCase):
         repeated = sorted({i for i in ids if ids.count(i) > 1})
         self.assertEqual(repeated, [])  # duplicate ids made $("videos") read the file list
 
+    def test_one_switch_gates_every_control_that_starts_a_build(self):
+        self.assertIn('id="random"', gui.PAGE)
+        self.assertIn("function syncActions()", gui.PAGE)
+        self.assertIn('document.querySelectorAll(".daybtn")', gui.PAGE)  # the per-day buttons too
+        self.assertIn("working = running || data.state === \"stopping\"", gui.PAGE)
+
+    def test_the_bar_shows_what_is_picked_and_speaks_its_state(self):
+        self.assertIn('id="picks"', gui.PAGE)
+        self.assertIn("function renderPicks()", gui.PAGE)
+        self.assertIn('role="status" aria-live="polite"', gui.PAGE)
+        self.assertIn("setBarAria(data.scan)", gui.PAGE)  # the probe's bar is announced too
+
+    def test_the_probe_is_the_only_source_of_the_cached_badge(self):
+        self.assertIn('id="cachebadge"', gui.PAGE)
+        self.assertIn('hidden = !(data.total && !data.probed)', gui.PAGE)
+
 
 class TrimTest(unittest.TestCase):
     def _timeline(self, folder: Path, name: str = "2020-05_spread") -> str:
@@ -845,6 +861,15 @@ class GuiDatesTest(unittest.TestCase):
                 gui.library_view(td, progress=lambda done, total, label: seen.append(done))
         self.assertEqual(seen, [])
 
+    def test_the_view_says_how_many_files_it_had_to_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "20261108120000.mp4").write_bytes(b"x")
+            with mock.patch.object(library, "cache_root", return_value=Path(td) / "cache"):
+                first = gui.library_view(td)
+                second = gui.library_view(td)
+        self.assertEqual(first["probed"], 1)   # nothing cached yet, so it was read
+        self.assertEqual(second["probed"], 0)  # the cache answered: the page shows its badge
+
 
 class ScanBarTest(unittest.TestCase):
     """The dates panel probes a folder before it can answer: the bar counts those files."""
@@ -881,12 +906,11 @@ class ClassicPageTest(unittest.TestCase):
         self.assertIn('id="alldays"', page)  # the dates panel as it shipped
         self.assertIn("function barText", page)  # the bar beside the timer
 
-    def test_classic_is_reached_by_path_or_query(self):
-        self.assertTrue(gui.classic_requested("/classic"))
-        self.assertTrue(gui.classic_requested("/classic/"))
-        self.assertTrue(gui.classic_requested("/", "ui=classic"))
-        self.assertFalse(gui.classic_requested("/", ""))
-        self.assertFalse(gui.classic_requested("/api/status"))
+    def test_a_missing_snapshot_is_an_error_not_a_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(gui, "PACKAGE", Path(td)):
+                with self.assertRaises(OSError):
+                    gui.classic_page()
 
     def test_the_live_page_offers_the_classic_one(self):
         self.assertIn('href="/classic"', gui.PAGE)

@@ -51,21 +51,11 @@ def classic_page() -> str:
     """The UI as it was before the redesign, frozen in ``classic.html`` beside this module.
 
     ``/classic`` keeps serving it however much ``PAGE`` changes, so the familiar screen stays
-    one URL away; that holds as long as the endpoints it calls keep working.
+    one URL away; that holds as long as the endpoints it calls keep working. A missing
+    snapshot is an error: falling back to ``PAGE`` would serve the very page it exists to
+    preserve.
     """
-    try:
-        return (PACKAGE / "classic.html").read_text(encoding="utf-8")
-    except OSError:  # a snapshot is meant to travel with the package, not to be fatal
-        log("classic UI snapshot missing: classic.html")
-        return PAGE
-
-
-def classic_requested(path: str, query: str = "") -> bool:
-    """Whether a request wants the frozen UI: ``/classic``, or ``/?ui=classic``."""
-    path = path.rstrip("/")
-    if path == "/classic":
-        return True
-    return path == "" and "classic" in parse_qs(query).get("ui", [])
+    return (PACKAGE / "classic.html").read_text(encoding="utf-8")
 
 
 def _num(value, default: float, lo: float, hi: float) -> float:
@@ -332,11 +322,13 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
     a bar while it waits for the reply.
     """
     roots = _check_roots(root_text)
-    entries = library.Library(progress=progress).entries(roots)
+    lib = library.Library(progress=progress)
+    entries = lib.entries(roots)
+    probed = lib.probed  # 0 when the cache answered every file
     months = library.month_summary(entries, orientation)
     if not months:
         return {"roots": roots, "total": 0, "months": [], "month": None, "days": [],
-                "date_sources": {}}
+                "date_sources": {}, "probed": probed}
     wanted = library.parse_month(month) if month else months[-1]["month"]
     table = library.census(entries, month=wanted, orientation=orientation).get(wanted, {})
     days = [{"day": day, "total": row["total"], "vertical": row["vertical"],
@@ -345,7 +337,7 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
              "minutes": round(row["duration"] / 60, 1)}
             for day, row in sorted(table.items())]
     return {"roots": roots, "total": len(entries), "months": months, "month": wanted,
-            "days": days, "date_sources": library.dates_summary(entries)}
+            "days": days, "date_sources": library.dates_summary(entries), "probed": probed}
 
 
 DATE_MODES = ("day", "month", "days")  # the three ways the dates panel asks for a build
@@ -737,33 +729,76 @@ PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Montage</title>
 <link rel="icon" href="data:,">
 <style>
-  :root { color-scheme: light dark; --line:#8884; --accent:#2563eb; }
-  body { font:14px/1.5 system-ui,-apple-system,sans-serif; margin:0; padding:22px; max-width:1000px; }
-  h1 { font-size:19px; margin:0 0 2px; }
-  .muted { opacity:.65; font-size:13px; }
+  :root {
+    color-scheme: light dark;
+    --fg:#1b1d22; --muted-fg:#5b6270; --bg:#f4f5f8; --panel:#fff;
+    --line:#dcdfe6; --accent:#2563eb; --accent-fg:#fff; --danger:#b91c1c;
+    --log-bg:#f0f2f6; --bar-bg:rgba(255,255,255,.94);
+    --radius:10px; --radius-sm:6px; --control:32px;
+    --fs-title:22px; --fs-section:15px; --fs-body:14px; --fs-meta:13px;
+    --shadow:0 1px 2px rgba(16,24,40,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg:#e7e9ee; --muted-fg:#99a1b0; --bg:#0f1115; --panel:#171a20;
+      --line:#2b303a; --accent:#5b8cff; --accent-fg:#0b1020; --danger:#c62f2f;
+      --log-bg:#0c0e12; --bar-bg:rgba(15,17,21,.94);
+      --shadow:0 1px 2px rgba(0,0,0,.4);
+    }
+  }
+  * { box-sizing:border-box; }
+  body { font:var(--fs-body)/1.55 system-ui,-apple-system,sans-serif; margin:0 auto;
+    padding:24px 24px 96px; max-width:1240px; background:var(--bg); color:var(--fg); }
+  h1 { font-size:var(--fs-title); margin:0; letter-spacing:-.01em; }
+  h2 { font-size:var(--fs-section); margin:0 0 10px; font-weight:600; }
+  a { color:var(--accent); }
+  .muted { color:var(--muted-fg); font-size:var(--fs-meta); }
+  .badge { font-size:12px; padding:1px 7px; border-radius:999px; border:1px solid var(--line);
+    background:var(--log-bg); color:var(--muted-fg); }
   #timer { font-variant-numeric: tabular-nums; }
   #bar { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  input[type=text], input[type=number], select { padding:6px 8px; border:1px solid var(--line);
-    border-radius:6px; font:inherit; background:transparent; color:inherit; }
-  button { padding:6px 11px; border:1px solid var(--line); border-radius:6px; background:transparent;
-    color:inherit; font:inherit; cursor:pointer; }
-  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  /* settings read as labelled fields, so a value never drifts from its label when wrapping */
+  .fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr));
+    gap:10px 12px; }
+  .fields label { display:flex; flex-direction:column; gap:4px; font-size:var(--fs-meta);
+    color:var(--muted-fg); }
+  .fields input, .fields select { width:100%; }
+  .fields .wide { grid-column:1 / -1; }  /* a value too long for one cell owns the row */
+  /* source on the left, dates and build settings on the right; one column when narrow */
+  .grid { display:grid; grid-template-columns:minmax(0,1.12fr) minmax(0,.88fr);
+    gap:18px; align-items:start; margin-top:14px; }
+  .col { display:flex; flex-direction:column; gap:18px; min-width:0; }
+  @media (max-width:1000px) { .grid { grid-template-columns:minmax(0,1fr); } }
+  input[type=text], input[type=number], select { height:var(--control); padding:0 9px;
+    border:1px solid var(--line); border-radius:var(--radius-sm); font:inherit;
+    background:var(--panel); color:inherit; }
+  input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible {
+    outline:2px solid var(--accent); outline-offset:2px; }
+  button { height:var(--control); padding:0 12px; border:1px solid var(--line);
+    border-radius:var(--radius-sm); background:transparent; color:inherit; font:inherit;
+    cursor:pointer; transition:border-color .12s, filter .12s; }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }
+  button.primary:hover:not(:disabled) { filter:brightness(1.06); }
   button:disabled { opacity:.5; cursor:default; }
-  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
-  .panel { border:1px solid var(--line); border-radius:10px; padding:12px; margin-top:14px; }
-  .list { max-height:210px; overflow:auto; margin-top:8px; }
-  .list label { display:flex; gap:8px; align-items:center; padding:2px 0; }
-  .dir { cursor:pointer; color:var(--accent); padding:1px 0; }
-  pre { background:#8881; padding:10px; border-radius:8px; max-height:200px; overflow:auto;
-    font-size:12px; margin:8px 0 0; white-space:pre-wrap; }
-  video { width:100%; max-height:420px; background:#000; border-radius:8px; margin-top:10px; }
+  button.on { background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
+    padding:16px; box-shadow:var(--shadow); }
+  .list { max-height:230px; overflow:auto; margin-top:10px; }
+  .list label { display:flex; gap:8px; align-items:center; padding:3px 0; }
+  .dir { cursor:pointer; color:var(--accent); padding:2px 0; }
+  pre { background:var(--log-bg); padding:10px 12px; border:1px solid var(--line);
+    border-radius:var(--radius-sm); max-height:220px; overflow:auto; font-size:12px;
+    margin:10px 0 0; white-space:pre-wrap; }
+  video { width:100%; max-height:420px; background:#000; border-radius:var(--radius-sm);
+    margin-top:10px; }
   .montage { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
   .mtitle { font-weight:600; }
-  .warn { background:#b91c1c; color:#fff; border-radius:8px; padding:8px 10px; margin:8px 0;
-    font-size:13px; }
+  .warn { background:var(--danger); color:#fff; border-radius:var(--radius-sm);
+    padding:8px 10px; margin:10px 0; font-size:var(--fs-meta); }
   #sel { max-height:190px; overflow-y:auto; }
-  #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:1px 0; }
+  #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:2px 0; }
   .editor { margin-top:10px; }
   .cliplist { max-height:330px; overflow:auto; margin:8px 0; }
   .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto;
@@ -777,18 +812,31 @@ PAGE = """<!doctype html>
   @media (max-width:620px) {  /* a narrow window: the buttons above the days, never below */
     .dates { grid-template-columns:minmax(0,1fr); }
     #dateacts { order:-1; }
+    body { padding-bottom:140px; }  /* the bar wraps to more than one line */
   }
+  /* the run bar: actions and live status stay put while the page scrolls */
+  #runbar { position:fixed; left:0; right:0; bottom:0; z-index:5;
+    background:var(--bar-bg); border-top:1px solid var(--line);
+    backdrop-filter:blur(8px); }
+  #runbar .inner { max-width:1240px; margin:0 auto; padding:10px 24px;
+    display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  #runbar .grow { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; }
+  #result { margin-top:18px; }
 </style></head><body>
 <div class="row" style="justify-content:space-between;align-items:baseline">
   <h1 style="margin:0">Montage</h1>
   <a href="/classic" class="muted" title="the page as it was before the redesign">classic UI</a>
 </div>
 <div id="stale" class="warn" style="display:none"></div>
-<div class="muted">Pick one or more folders, tick the videos, build. Only video files are listed.</div>
+<div class="muted" style="margin-top:4px">Pick one or more folders, tick the videos, build. Only video files are listed.</div>
 
+<div class="grid">
+<div class="col">
 <div class="panel">
+  <h2>Source</h2>
   <div class="row">
-    <input id="path" type="text" style="flex:1;min-width:300px" placeholder="folder path">
+    <input id="path" type="text" style="flex:1;min-width:240px" placeholder="folder path">
     <button onclick="up()">Up</button>
     <button onclick="scan()">Scan</button>
   </div>
@@ -815,10 +863,13 @@ PAGE = """<!doctype html>
   </div>
   <div id="sel" class="list"></div>
 </div>
+</div>
 
+<div class="col">
 <div class="panel">
+  <h2>Dates</h2>
   <div class="row">
-    <input id="libroot" type="text" style="flex:1;min-width:300px" placeholder="folders to scan for dates (semicolon separated)">
+    <input id="libroot" type="text" style="flex:1;min-width:200px" placeholder="folders to scan for dates (semicolon separated)">
     <button onclick="scanLibrary()">Scan library</button>
   </div>
   <div class="muted" style="margin-top:6px">Days marked day-ready can be cut on their own. Spread picks 5-31 files across the month.</div>
@@ -830,41 +881,41 @@ PAGE = """<!doctype html>
       <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day this month marks day-ready">Build all ready days</button>
     </div>
   </div>
+  <div class="fields" style="margin-top:12px">
+    <label>clips/day<input id="maxclips" type="number" value="10" min="1" max="40"></label>
+    <label>videos/month<input id="videos" type="number" value="8" min="5" max="31"></label>
+  </div>
   <div class="row" style="margin-top:10px">
-    <label><input id="maxclips" type="number" value="10" min="1" max="40" style="width:56px"> clips/day</label>
-    <label><input id="videos" type="number" value="8" min="5" max="31" style="width:56px"> videos/month</label>
     <label class="muted"><input id="split" type="checkbox"> split vertical / horizontal</label>
     <span id="planinfo" class="muted"></span>
+    <span id="cachebadge" class="badge" hidden title="the metadata cache answered the whole scan, so no file was probed">dates cached</span>
   </div>
 </div>
 
 <div class="panel">
-  <div class="row">
-    <label><input id="target" type="number" value="45" min="2" step="1" style="width:76px"> seconds</label>
-    <label><input id="persource" type="number" value="2" min="1" max="10" style="width:56px"> per file</label>
-    <label><input id="mindur" type="number" value="2" min="0.5" step="0.5" style="width:66px"> clip min</label>
-    <label><input id="maxdur" type="number" value="8" min="1" step="0.5" style="width:66px"> clip max</label>
-    <label><input id="montages" type="number" value="2" min="1" max="6" style="width:48px"> montages</label>
-    <label class="muted" title="Whisper word timestamps: speech density in the score, and cuts snap to words (slow the first time, then cached per clip)"><input id="asr" type="checkbox"> speech</label>
-    <label class="muted" title="laughter and applause from the audio track (slow the first time, then cached per clip)"><input id="laugh" type="checkbox"> laughter</label>
-    <select id="orient">
+  <h2>Build</h2>
+  <div class="fields">
+    <label>seconds<input id="target" type="number" value="45" min="2" step="1"></label>
+    <label>per file<input id="persource" type="number" value="2" min="1" max="10"></label>
+    <label>clip min<input id="mindur" type="number" value="2" min="0.5" step="0.5"></label>
+    <label>clip max<input id="maxdur" type="number" value="8" min="1" step="0.5"></label>
+    <label>montages<input id="montages" type="number" value="2" min="1" max="6"></label>
+    <label class="wide">output<select id="orient">
       <option value="1920x1080:pad">landscape 16:9</option>
       <option value="1080x1920:fill">vertical 9:16</option>
       <option value="1080x1080:fill">square 1:1</option>
-    </select>
+    </select></label>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <label class="muted" title="Whisper word timestamps: speech density in the score, and cuts snap to words (slow the first time, then cached per clip)"><input id="asr" type="checkbox"> speech</label>
+    <label class="muted" title="laughter and applause from the audio track (slow the first time, then cached per clip)"><input id="laugh" type="checkbox"> laughter</label>
   </div>
   <div class="row" style="margin-top:8px">
     <input id="music" type="text" style="flex:1;min-width:260px" placeholder="music file (optional)">
   </div>
-  <div class="row" style="margin-top:12px">
-    <button id="run" class="primary" onclick="start()">Build montage</button>
-    <button onclick="randomBuild()" title="10 random videos that already have signals scanned: 6 seconds from each, 60 seconds in all">Random montage</button>
-    <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
-    <span id="state" class="muted">ready</span>
-    <span id="timer" class="muted"></span>
-    <span id="bar" class="muted"></span>
-  </div>
   <pre id="log"></pre>
+</div>
+</div>
 </div>
 
 <div class="panel" id="result" style="display:none">
@@ -872,14 +923,37 @@ PAGE = """<!doctype html>
   <div id="players"></div>
 </div>
 
+<div id="runbar"><div class="inner">
+  <button id="run" class="primary" onclick="start()">Build montage</button>
+  <button id="random" onclick="randomBuild()" title="10 random videos that already have signals scanned: 6 seconds from each, 60 seconds in all">Random montage</button>
+  <button id="stop" onclick="stopBuild()" disabled title="stop the probe or the build">Stop</button>
+  <span id="picks" class="muted"></span>
+  <span id="state" class="muted" role="status" aria-live="polite">ready</span>
+  <span id="timer" class="muted"></span>
+  <span id="bar" class="muted grow"></span>
+</div></div>
+
 <script>
 const $ = (id) => document.getElementById(id);
-const sel = new Map();
+const sel = new Map();  // path -> { rel, size }: the ticked files and how big each one is
 let cur = { path: "", parent: "", dirs: [], videos: [], deep: true };
 let orient = "any";
 let lib = { root: "", month: null, months: [], days: [], total: 0 };
 const mb = (n) => (n / 1048576).toFixed(1) + " MB";
+const human = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : mb(n));
 const setState = (t) => { $("state").textContent = t; };
+let working = false;  // a build or a probe owns the pipeline: nothing else may start
+let readyDays = 0;    // day-ready days in the open month
+
+// Every control that starts work goes off together, so a second build can never start
+// behind the first; each keeps its own reason to be off when nothing is running.
+function syncActions() {
+  $("run").disabled = working || $("run").dataset.blocked === "1";
+  $("random").disabled = working;
+  $("spread").disabled = working || !lib.month;
+  $("alldays").disabled = working || !readyDays;
+  document.querySelectorAll(".daybtn").forEach((btn) => { btn.disabled = working; });
+}
 // m:ss (or h:mm:ss), for the run timer and the estimate beside it
 const clock = (seconds) => {
   const s = Math.max(0, Math.round(seconds));
@@ -888,9 +962,6 @@ const clock = (seconds) => {
   return (h ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 };
 
-// "0:42 \u00b7 montage 2 of 3 \u00b7 rendering 3/8 \u00b7 ~4:10 left": the status carries the
-// elapsed seconds, so this is formatting only; the estimate appears once the pipeline has
-// a rate, and belongs beside the montage it counts the rest of.
 // The bar the CLI draws on a terminal, from the counts the status already carries.
 function barText(p) {
   const width = 24, total = p.total || 0;
@@ -901,6 +972,22 @@ function barText(p) {
     total + " (" + Math.floor(100 * done / total) + "%)";
 }
 
+// The ASCII bar is for the eye; a screen reader gets the same counts as a progress bar.
+// aria-valuemin is left unset, since zero is a progressbar's default.
+function setBarAria(p) {
+  const el = $("bar");
+  const keys = ["role", "aria-valuemax", "aria-valuenow", "aria-label"];
+  if (!p || !p.total) { keys.forEach((k) => el.removeAttribute(k)); return; }
+  const done = Math.max(0, Math.min(p.done || 0, p.total));
+  el.setAttribute("role", "progressbar");
+  el.setAttribute("aria-valuemax", String(p.total));
+  el.setAttribute("aria-valuenow", String(done));
+  el.setAttribute("aria-label", (p.phase || "progress") + " " + done + " of " + p.total);
+}
+
+// "0:42 \u00b7 montage 2 of 3 \u00b7 rendering 3/8 \u00b7 ~4:10 left": the status carries the
+// elapsed seconds, so this is formatting only; the estimate appears once the pipeline has
+// a rate, and belongs beside the montage it counts the rest of.
 function timerText(data) {
   const bits = [];
   if (data.elapsed != null) bits.push(clock(data.elapsed));
@@ -953,7 +1040,7 @@ function renderVideos() {
     box.type = "checkbox";
     box.checked = sel.has(v.path);
     box.onchange = () => {
-      if (box.checked) sel.set(v.path, v.rel); else sel.delete(v.path);
+      if (box.checked) sel.set(v.path, { rel: v.rel, size: v.size }); else sel.delete(v.path);
       renderSel();
     };
     const name = document.createElement("span");
@@ -970,21 +1057,32 @@ function renderSel() {
   const el = $("sel");
   el.textContent = "";
   $("selinfo").textContent = sel.size ? sel.size + " selected" : "nothing selected yet";
-  sel.forEach((rel, path) => {
+  sel.forEach((file, path) => {
     const row = document.createElement("div");
     row.className = "row";
     const name = document.createElement("span");
-    name.textContent = rel; name.title = path;
+    name.textContent = file.rel; name.title = path;
     const x = document.createElement("button");
     x.textContent = "\\u2715"; x.title = "remove";
     x.onclick = () => { sel.delete(path); renderSel(); renderVideos(); };
     row.append(name, x);
     el.append(row);
   });
+  renderPicks();
+}
+
+// What Build montage will spend, beside the button that spends it. A file only carries a
+// size when a listing showed one, so the total appears only when every picked file has it.
+function renderPicks() {
+  const el = $("picks"), n = sel.size;
+  if (!n) { el.textContent = "no videos picked"; return; }
+  const sizes = [...sel.values()].map((file) => file.size);
+  const total = sizes.every(Number.isFinite) ? " · " + human(sizes.reduce((a, b) => a + b, 0)) : "";
+  el.textContent = n + " video" + (n === 1 ? "" : "s") + total;
 }
 
 function addAll() {
-  cur.videos.forEach((v) => { if (!v.excluded) sel.set(v.path, v.rel); });
+  cur.videos.forEach((v) => { if (!v.excluded) sel.set(v.path, { rel: v.rel, size: v.size }); });
   renderSel(); renderVideos();
 }
 function clearSel() { sel.clear(); renderSel(); renderVideos(); }
@@ -996,7 +1094,7 @@ async function browse() {
     const res = await fetch("/api/browse");
     const data = await res.json();
     if (!res.ok) { setState("error: " + data.error); return; }
-    data.paths.forEach((p) => sel.set(p, p.split(/[\\/]/).pop()));
+    data.paths.forEach((p) => sel.set(p, { rel: p.split(/[\\/]/).pop(), size: null }));
     renderSel(); renderVideos();
     setState("ready");
   } catch (err) { setState("error: " + err.message); }
@@ -1013,12 +1111,14 @@ async function post(url, payload) {
 
 // Start one build and keep the pane polling it; a refused request says why.
 async function runBuild(payload) {
-  $("run").disabled = true;
+  working = true;  // until a poll says otherwise, this build owns the pipeline
+  syncActions();
   setState("starting\\u2026");
   try {
     await post("/api/run", payload);
   } catch (err) {
-    $("run").disabled = false;
+    working = false;
+    syncActions();
     setState("error: " + err.message);
     return;
   }
@@ -1079,19 +1179,19 @@ function renderStatus(data) {
   $("log").textContent = data.lines.join("\\n");
   $("log").scrollTop = $("log").scrollHeight;
   const running = data.state === "running";
-  const busy = running || data.state === "stopping";
+  working = running || data.state === "stopping";
   $("stop").disabled = !running;
+  syncActions();
   // one expression, so a finished build's "took" is never left beside a running state
-  $("timer").textContent = busy ? timerText(data)
+  $("timer").textContent = working ? timerText(data)
     : (data.took ? "took " + clock(data.took) : "");
-  $("bar").textContent = busy && data.progress ? barText(data.progress) : "";
-  if (busy) {
-    $("run").disabled = true;
+  $("bar").textContent = working && data.progress ? barText(data.progress) : "";
+  setBarAria(working ? data.progress : null);
+  if (working) {
     setState(data.state === "stopping" ? "stopping\\u2026" : "working\\u2026");
     timer = setTimeout(poll, 800);
     return;
   }
-  $("run").disabled = $("run").dataset.blocked === "1";
   if (data.state === "error") { $("result").style.display = "none"; setState("error: " + data.error); return; }
   if (data.state === "stopped" && !data.output) {
     $("result").style.display = "none";
@@ -1204,7 +1304,8 @@ async function toggleEditor(edl, card) {
     setState("starting the new cut\u2026");
     try {
       await post("/api/trim", { edl: data.edl, drop: [...drops] });
-      $("run").disabled = true;
+      working = true;
+      syncActions();
       poll();
     } catch (err) {
       setState("error: " + err.message);
@@ -1221,7 +1322,7 @@ async function checkEnv() {
   showStale(data);
   if (data.missing && data.missing.length) {
     $("run").dataset.blocked = "1";
-    $("run").disabled = true;
+    syncActions();
     setState("cannot build: " + data.missing.join(" + ") + " not on PATH");
   }
 }
@@ -1301,7 +1402,7 @@ async function selectFolder() {
     const data = await res.json();
     if (!res.ok) { $("scaninfo").textContent = data.error || "scan failed"; continue; }
     if (folder === chosen[0]) { cur = data; renderVideos(); }
-    data.videos.forEach((v) => { if (!v.excluded) { sel.set(v.path, v.rel); added++; } });
+    data.videos.forEach((v) => { if (!v.excluded) { sel.set(v.path, { rel: v.rel, size: v.size }); added++; } });
   }
   renderSel();
   $("scaninfo").textContent = added + " video file(s) from " + chosen.length +
@@ -1324,12 +1425,14 @@ async function scanLibrary(month) {
     if (data.state === "running" || data.state === "stopping") return;
     $("timer").textContent = "";
     $("bar").textContent = data.scan ? "scanning " + barText(data.scan) : "";
+    setBarAria(data.scan);
   }, 500);
   try {
     const res = await fetch(url);
     const data = await res.json();
     if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
     lib = data;
+    $("cachebadge").hidden = !(data.total && !data.probed);  // nothing probed: the cache answered
     renderMonths();
     renderDays();
     const src = Object.entries(data.date_sources || {}).map(([k, v]) => k + " " + v).join(", ");
@@ -1368,10 +1471,9 @@ function renderDays() {
   if (!lib.month) return;
   $("spread").textContent = "Spread across " + lib.month;
   // the server marks which days are day-ready, so the page never holds the rule
-  const ready = (lib.days || []).filter((d) => d.ready).length;
-  $("alldays").textContent = ready
-    ? "Build " + ready + " ready day" + (ready === 1 ? "" : "s") : "No ready days";
-  $("alldays").disabled = !ready;
+  readyDays = (lib.days || []).filter((d) => d.ready).length;
+  $("alldays").textContent = readyDays
+    ? "Build " + readyDays + " ready day" + (readyDays === 1 ? "" : "s") : "No ready days";
   const head = document.createElement("div");
   head.className = "muted";
   head.textContent = lib.month + " - " + lib.days.length + " day(s) with footage";
@@ -1384,11 +1486,13 @@ function renderDays() {
     text.textContent = d.day + " - " + d.total + " video(s), " + d.vertical + "V/" + d.horizontal +
       "H, " + d.minutes + " min" + (d.ready ? " - day-ready" : "");
     const btn = document.createElement("button");
+    btn.className = "daybtn";
     btn.textContent = "Day montage";
     btn.onclick = () => buildDate("day", d.day);
     row.append(btn, text);
     el.append(row);
   });
+  syncActions();
 }
 
 async function buildDate(mode, day) {
@@ -1436,7 +1540,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         url = urlparse(self.path)
         try:
-            if classic_requested(url.path, url.query):
+            if url.path.rstrip("/") == "/classic":
                 return self._body(classic_page().encode(), "text/html; charset=utf-8")
             if url.path == "/":
                 return self._body(PAGE.encode(), "text/html; charset=utf-8")
