@@ -1195,7 +1195,20 @@ class JobTimerTest(unittest.TestCase):
             ("[montage] clip 3/8 rendered", 205.0)])["progress"]
         self.assertEqual((progress["phase"], progress["done"], progress["total"]),
                          ("rendering", 3, 8))
+        self.assertEqual((progress["montage"], progress["montages"]), (2, 3))
         self.assertEqual(progress["eta"], 150)  # 15 s a clip, 5 left, montages 2 and 3
+
+    def test_a_new_job_does_not_inherit_the_last_montage(self):
+        job = self.started()
+        self.assertEqual(self.feed(job, [
+            ("[montage] timeline -> x.edl.json (8.0s) [montage 3/3]", 170.0),
+            ("[montage] clip 8/8 rendered", 200.0)])["progress"]["montage"], 3)  # job one's
+        # the second job starts its own montages, and a job that cuts one never logs a marker,
+        # so the label must be gone before its render rather than for its scan only
+        progress = self.feed(job, [("[montage] scanned 1/12: a.mp4", 205.0),
+                                   ("[montage] clip 1/5 rendered", 215.0)])["progress"]
+        self.assertEqual((progress["phase"], progress["montage"], progress["montages"]),
+                         ("rendering", 0, 0))
 
     def test_the_last_clip_leaves_no_estimate_to_show(self):
         job = self.started()
@@ -1215,6 +1228,7 @@ class JobTimerTest(unittest.TestCase):
     def test_the_page_offers_the_timer(self):
         self.assertIn('id="timer"', gui.PAGE)
         self.assertIn("timerText", gui.PAGE)
+        self.assertIn("p.montage", gui.PAGE)
 
 
 class SourceSafetyTest(unittest.TestCase):

@@ -440,6 +440,8 @@ class Job:
         step, total = int(counted.group(1)), int(counted.group(2))
         if phase != self.phase or step <= self.done:  # a new phase, or the next montage
             self.phase, self._base = phase, (now, step)
+            if phase == "scanning":  # a new job: the last job's montages are all cut
+                self.round = (0, 0)
         self.done, self.total = step, total
         waited, gained = now - self._base[0], step - self._base[1]
         if step < total and waited >= 2.0 and gained >= 1:
@@ -457,6 +459,7 @@ class Job:
             progress = None
             if self.total:
                 progress = {"phase": self.phase, "done": self.done, "total": self.total,
+                            "montage": self.round[0], "montages": self.round[1],
                             "eta": None if self.eta is None else round(self.eta)}
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
@@ -599,12 +602,14 @@ const clock = (seconds) => {
   return (h ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 };
 
-// "1:12 \u00b7 scanning 34/96 \u00b7 ~2:40 left": the status carries the elapsed seconds, so this
-// is formatting only; the estimate appears once the pipeline has a rate.
+// "0:42 \u00b7 montage 2 of 3 \u00b7 rendering 3/8 \u00b7 ~4:10 left": the status carries the
+// elapsed seconds, so this is formatting only; the estimate appears once the pipeline has
+// a rate, and belongs beside the montage it counts the rest of.
 function timerText(data) {
   const bits = [];
   if (data.elapsed != null) bits.push(clock(data.elapsed));
   const p = data.progress;
+  if (p && p.montage) bits.push("montage " + p.montage + " of " + p.montages);
   if (p) bits.push(p.phase + " " + p.done + "/" + p.total);
   if (p && p.eta) bits.push("~" + clock(p.eta) + " left");
   return bits.join(" \u00b7 ");
