@@ -1712,9 +1712,24 @@ class LastBuildTest(unittest.TestCase):
 
     def test_only_the_fields_the_page_draws_are_kept(self):
         (self.folder / "last.json").write_text(
-            '{"report": {"clips": 2}, "outputs": ["a.mp4", 7], "finished": 12, "state": "error"}')
+            '{"report": {"clips": 2}, "outputs": ["a.mp4", 7], "finished": 12, '
+            '"state": "error", "days": {"2025-11-11": "failed"}}')
         self.assertEqual(gui._read_last(), {"report": {"clips": 2}, "outputs": ["a.mp4"],
-                                            "state": "error"})
+                                            "state": "error",
+                                            "days": {"2025-11-11": "failed"}})
+
+    def test_the_days_a_sweep_covered_come_back_with_the_record(self):
+        (self.video / "2025-11-03_day.mp4").write_bytes(b"x")
+        sweep = gui.Job()
+        sweep.days = {"2025-11-03": "done", "2025-11-04": "failed"}
+        sweep._publish([{"label": "2025-11-03", "montage": 1, "of": 1, "clips": 2,
+                         "duration": 10.0, "target": 10.0, "output": "2025-11-03_day.mp4"}],
+                       ["2025-11-03_day.mp4"], 1, 1, "done")
+        reloaded = gui.Job()  # the page reloading after the server restarted
+        reloaded.restore()
+        self.assertEqual(reloaded.snapshot()["days"], sweep.days)
+        reloaded._begin()  # a new run does not inherit the last sweep's marks
+        self.assertEqual(reloaded.snapshot()["days"], {})
 
     def test_a_record_kept_before_the_outcome_was_is_drawn_as_finished(self):
         (self.folder / "last.json").write_text('{"report": {"clips": 2}, "outputs": ["a.mp4"]}')

@@ -548,7 +548,7 @@ LAST_FILE = CACHE_DIR / "last_build.json"  # the finished build a reload should 
 
 
 def _read_last() -> dict | None:
-    """The build this server finished on an earlier run, in the two fields the page draws.
+    """The run this server finished last time: what it made, how it ended, and its days.
 
     A reload used to lose the result with the process: the montage stayed in montage_out
     while the page came back empty. Anything unexpected in the record is ignored rather
@@ -561,11 +561,12 @@ def _read_last() -> dict | None:
         return None
     if not isinstance(report, dict) or not isinstance(names, list):
         return None
-    state = record.get("state")
+    state, days = record.get("state"), record.get("days")
     return {"report": report,
             "outputs": [name for name in names if isinstance(name, str)],
             # a record kept before the outcome was names it as finished, which it always was
-            "state": state if isinstance(state, str) else "done"}
+            "state": state if isinstance(state, str) else "done",
+            "days": days if isinstance(days, dict) else {}}
 
 
 def _write_last(record: dict) -> None:
@@ -616,6 +617,17 @@ class Job:
             self.phase, self.done, self.total = "", 0, 0
             self.eta, self.round = None, (0, 0)
             self.days = {}  # a new job owns no day until it says which ones it sweeps
+
+    def restore(self) -> None:
+        """Pick up the run this server finished last time, and the days its sweep covered.
+
+        The record beside the cache is the only thing that outlives the process: the page
+        draws that build from it and marks the days the sweep built, failed or never
+        reached. A new run clears the map, so no day wears another sweep's state.
+        """
+        self.last = _read_last()
+        if self.last:
+            self.days = dict(self.last["days"])
 
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
@@ -742,7 +754,8 @@ class Job:
             self.error = error
             # a stop or a failure keeps the montages that did render; a stop before anything
             # rendered keeps the build that did
-            saved = {"report": self.report, "outputs": list(names), "state": state} if names else None
+            saved = ({"report": self.report, "outputs": list(names), "state": state,
+                      "days": dict(self.days)} if names else None)
             if saved:
                 self.last = saved
         if saved:
@@ -818,7 +831,7 @@ class Job:
 
 
 JOB = Job()
-JOB.last = _read_last()  # the build this server finished last time, if the cache kept it
+JOB.restore()  # the build and the day map this server had before it restarted
 SCAN = Scan()  # the dates panel's probe, reported beside the build's progress
 
 PAGE = """<!doctype html>
