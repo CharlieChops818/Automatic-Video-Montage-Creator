@@ -362,8 +362,10 @@ def _date_job(picks: list[dict], stem: str, suffix: str, orientation: str,
            "chrono": True, **_shape(payload, orientation)}
     span = library.span(p["day"] for p in picks) or stem
     out = VIDEO_DIR / f"{span}_{suffix}.mp4"
+    days = {p["day"] for p in picks}
     return {"sources": [p["path"] for p in picks], "cfg": cfg, "out": out,
             "timeline": JSON_DIR / f"{out.stem}.edl.json",
+            "day": next(iter(days)) if len(days) == 1 else None,  # a sweep shows each day
             "asr": bool(payload.get("asr")), "laugh": bool(payload.get("laugh")),
             "label": f"{span} {orientation} ({len(picks)} file(s))"}
 
@@ -542,6 +544,41 @@ def _thumb(edl_name: str, clip_id: str) -> Path:
     return out
 
 
+LAST_FILE = CACHE_DIR / "last_build.json"  # the finished build a reload should still show
+
+
+def _read_last() -> dict | None:
+    """The build this server finished on an earlier run, in the two fields the page draws.
+
+    A reload used to lose the result with the process: the montage stayed in montage_out
+    while the page came back empty. Anything unexpected in the record is ignored rather
+    than breaking the status poll that reads it.
+    """
+    try:
+        record = json.loads(LAST_FILE.read_text(encoding="utf-8"))
+        report, names = record["report"], record["outputs"]
+    except (OSError, ValueError, TypeError, KeyError):  # missing, unreadable, not a record
+        return None
+    if not isinstance(report, dict) or not isinstance(names, list):
+        return None
+    return {"report": report, "outputs": [name for name in names if isinstance(name, str)]}
+
+
+def _write_last(record: dict) -> None:
+    """Save a finished build, so a reload -- and the restart behind it -- still shows it."""
+    try:
+        LAST_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LAST_FILE.write_text(json.dumps(record), encoding="utf-8")
+    except OSError:
+        pass  # a read-only cache must not fail a build that already rendered
+
+
+def _output_urls(names: list[str]) -> list[str]:
+    """One URL per montage still on disk; the mtime query stops the player using an old copy."""
+    return [f"/output/{name}?v={int((VIDEO_DIR / name).stat().st_mtime)}"
+            for name in names if (VIDEO_DIR / name).is_file()]
+
+
 class Job:
     """One build at a time, with the pipeline's log lines streamed to the page."""
 
@@ -561,6 +598,8 @@ class Job:
         self.eta: float | None = None  # seconds left in this phase, all montages included
         self.round = (0, 0)        # (this montage, of) while rendering
         self._base = (0.0, 0)      # (time, count) when the current phase was first seen
+        self.days: dict[str, str] = {}  # a dates-panel sweep: each day's state, queued at first
+        self.last: dict | None = None   # the build before this one, kept on disk for a reload
 
     def _begin(self) -> None:
         """Clear the pane for a new job, whichever worker is about to run."""
@@ -572,10 +611,15 @@ class Job:
             self.job_started, self.finished = time.time(), None
             self.phase, self.done, self.total = "", 0, 0
             self.eta, self.round = None, (0, 0)
+            self.days = {}  # a new job owns no day until it says which ones it sweeps
 
     def start(self, jobs: list[dict], music: str | None) -> None:
         """Queue one or more builds (a split orientation run is two) on a worker thread."""
         self._begin()
+        with self.lock:
+            # a sweep owns its days from the first poll: queued is a state the panel shows,
+            # and "skipped" then means the sweep ended before that day had its turn
+            self.days = {job["day"]: "queued" for job in jobs if job.get("day")}
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
     def start_trim(self, edl: dict, out: Path, timeline: Path) -> None:
@@ -588,9 +632,12 @@ class Job:
         parts: list[dict] = []
         names: list[str] = []
         made = asked = 0
+        current = None  # the day this sweep is on, for the panel's per-day state
         try:
             bed = {"file": music, "offset": 0.0, "volume": 0.45} if music else None
-            for job in jobs:
+            for index, job in enumerate(jobs):
+                current = job.get("day")
+                self._day(current, "building")
                 log(f"--- {job.get('label') or 'montage'}")
                 report = agent.run(job["sources"], cfg=job["cfg"], out=job["out"],
                                    timeline=job["timeline"], music=bed,
@@ -604,19 +651,24 @@ class Job:
                 made += report.get("montages", 1)
                 asked += report.get("requested", report.get("montages", 1))
                 # one entry per montage, so the page can show every cut on its own
-                for index, sub in enumerate(report.get("parts") or []):
+                for i, sub in enumerate(report.get("parts") or []):
                     parts.append({"label": job.get("label"),
-                                  "montage": sub.get("montage", index + 1),
+                                  "montage": sub.get("montage", i + 1),
                                   "of": report.get("requested", 1),
                                   "clips": sub["clips"], "duration": sub["duration"],
                                   "target": sub["target"], "edl": sub.get("edl"),
-                                  "output": (Path(str(produced[index])).name
-                                             if len(produced) > index else None)})
+                                  "output": (Path(str(produced[i])).name
+                                             if len(produced) > i else None)})
+                # a split run builds the same day twice: only its last job finishes the day
+                if current and not any(other.get("day") == current for other in jobs[index + 1:]):
+                    self._day(current, "done")
             self._publish(parts, names, made, asked, "done")
         except Cancelled:  # the page's stop button: keep what finished, no error
             log("stopped")
+            self._settle_days(current, "stopped")
             self._publish(parts, names, made, asked, "stopped")
         except Exception as exc:  # surface any failure to the page
+            self._settle_days(current, "failed")
             with self.lock:
                 self.error = str(exc)
                 self.state = "error"
@@ -640,6 +692,22 @@ class Job:
                 self.error = str(exc)
                 self.state = "error"
 
+    def _day(self, day: str | None, state: str) -> None:
+        """One day of a sweep changed state; a build that spans weeks names no single day."""
+        if not day:
+            return
+        with self.lock:
+            self.days[day] = state
+
+    def _settle_days(self, current: str | None, state: str) -> None:
+        """End a sweep: the day it was on says how, and the days it never reached were skipped."""
+        with self.lock:
+            if current and self.days.get(current) == "building":
+                self.days[current] = state
+            for day, seen in self.days.items():  # values only: no key is added here
+                if seen == "queued":
+                    self.days[day] = "skipped"
+
     def _publish(self, parts: list[dict], names: list[str], made: int, asked: int,
                  state: str) -> None:
         """Hand the page the montages finished so far, however the run ended."""
@@ -656,6 +724,12 @@ class Job:
             self.output = names[0] if names else None
             self.finished = time.time()
             self.state = state
+            # a stop before anything rendered keeps the build that did render
+            saved = {"report": self.report, "outputs": list(names)} if names else None
+            if saved:
+                self.last = saved
+        if saved:
+            _write_last(saved)  # a reload -- or the restart behind it -- still shows this
 
     def busy(self) -> bool:
         with self.lock:
@@ -705,15 +779,18 @@ class Job:
 
     def snapshot(self) -> dict:
         with self.lock:
-            outputs = [f"/output/{name}?v={int((VIDEO_DIR / name).stat().st_mtime)}"
-                       for name in self.outputs if (VIDEO_DIR / name).exists()]
+            outputs = _output_urls(self.outputs)
+            saved = _output_urls(self.last["outputs"]) if self.last else []
+            # a saved build whose files have since gone is not a result worth showing
+            last_view = {"report": self.last["report"], "outputs": saved} if saved else None
             progress = None
             if self.total:
                 progress = {"phase": self.phase, "done": self.done, "total": self.total,
                             "eta": None if self.eta is None else round(self.eta)}
             return {"state": self.state, "lines": self.lines[-200:], "report": self.report,
                     "error": self.error, "output": outputs[0] if outputs else None,
-                    "outputs": outputs, "missing": [b for b in BINARIES if not have(b)],
+                    "outputs": outputs, "last": last_view, "days": dict(self.days),
+                    "missing": [b for b in BINARIES if not have(b)],
                     "started": STARTED, "stale": stale_code(), "progress": progress,
                     "montage": self.round[0], "montages": self.round[1],
                     "elapsed": (round(time.time() - self.job_started)
@@ -723,6 +800,7 @@ class Job:
 
 
 JOB = Job()
+JOB.last = _read_last()  # the build this server finished last time, if the cache kept it
 SCAN = Scan()  # the dates panel's probe, reported beside the build's progress
 
 PAGE = """<!doctype html>
@@ -823,6 +901,10 @@ PAGE = """<!doctype html>
   #runbar .grow { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis;
     white-space:nowrap; }
   #result { margin-top:18px; }
+  /* a day's own state during a sweep, spelled beside it and coloured at the two ends */
+  .dstate:empty { display:none; }
+  .dstate[data-state=done] { color:var(--accent); }
+  .dstate[data-state=failed] { color:var(--danger); }
 </style></head><body>
 <div class="row" style="justify-content:space-between;align-items:baseline">
   <h1 style="margin:0">Montage</h1>
@@ -944,6 +1026,7 @@ const human = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : mb
 const setState = (t) => { $("state").textContent = t; };
 let working = false;  // a build or a probe owns the pipeline: nothing else may start
 let readyDays = 0;    // day-ready days in the open month
+let dayStates = {};   // day -> the sweep's state for it, from the last status poll
 
 // Every control that starts work goes off together, so a second build can never start
 // behind the first; each keeps its own reason to be off when nothing is running.
@@ -1174,6 +1257,59 @@ async function poll() {
   }
 }
 
+let shown = "";  // the outputs already drawn, so a poll never reloads a playing video
+
+// One finished build's summary and players: this session's run, or the build a reload
+// restored from the record the server saved beside its cache.
+function showResult(data, prefix) {
+  const r = data.report || {};
+  const parts = r.parts || [];
+  const made = r.montages || 1, asked = r.requested || made;
+  $("result").style.display = "";
+  $("rsummary").textContent = prefix + (asked > made
+    ? made + " of " + asked + " montages (footage used up)"
+    : made + " montage" + (made > 1 ? "s" : "")) +
+    " \u00b7 " + (r.clips || 0) + " clips \u00b7 " + (r.duration || 0) + "s of video";
+  const key = (data.outputs || []).join("|");
+  if (key === shown) return;  // already on screen: rebuilding the cards would restart it
+  shown = key;
+  const box = $("players");
+  box.textContent = "";
+  (data.outputs || []).forEach((url, i) => {
+    const part = parts[i] || {};
+    const name = decodeURIComponent(url.split("/").pop().split("?")[0]);
+    const card = document.createElement("div");
+    card.className = "montage";
+    const head = document.createElement("div");
+    head.className = "mtitle";
+    head.textContent = "montage " + (part.montage || i + 1) +
+      (part.of > 1 ? " of " + part.of : "") + " \u00b7 " + name;
+    const meta = document.createElement("div");
+    meta.className = "muted";
+    meta.textContent = [(part.clips ? part.clips + " clip" + (part.clips > 1 ? "s" : "") : ""),
+      (part.duration ? part.duration.toFixed(1) + "s" : ""), (part.label || "")]
+      .filter(Boolean).join(" \u00b7 ");
+    const v = document.createElement("video");
+    v.controls = true; v.preload = "metadata"; v.src = url;
+    const a = document.createElement("a");
+    a.href = url; a.download = ""; a.textContent = "download " + name;
+    card.append(head, meta, v, a);
+    const edit = document.createElement("button");
+    edit.textContent = "Edit clips\u2026";
+    edit.title = "drop clips that do not fit and render a new file";
+    edit.style.marginTop = "8px";
+    edit.onclick = () => toggleEditor(part.edl || "", card);
+    card.append(edit);
+    box.append(card);
+  });
+}
+
+// Nothing to show: the panel goes away and the next build draws its cards afresh.
+function hideResult() {
+  $("result").style.display = "none";
+  shown = "";
+}
+
 function renderStatus(data) {
   showStale(data);
   $("log").textContent = data.lines.join("\\n");
@@ -1182,61 +1318,29 @@ function renderStatus(data) {
   working = running || data.state === "stopping";
   $("stop").disabled = !running;
   syncActions();
+  dayStates = data.days || {};  // a sweep says where each day it owns stands
+  paintDays();
   // one expression, so a finished build's "took" is never left beside a running state
   $("timer").textContent = working ? timerText(data)
     : (data.took ? "took " + clock(data.took) : "");
   $("bar").textContent = working && data.progress ? barText(data.progress) : "";
   setBarAria(working ? data.progress : null);
   if (working) {
-    setState(data.state === "stopping" ? "stopping\\u2026" : "working\\u2026");
+    setState(data.state === "stopping" ? "stopping\u2026" : "working\u2026");
     timer = setTimeout(poll, 800);
     return;
   }
-  if (data.state === "error") { $("result").style.display = "none"; setState("error: " + data.error); return; }
-  if (data.state === "stopped" && !data.output) {
-    $("result").style.display = "none";
-    setState("stopped");
+  if (data.state === "error") { hideResult(); setState("error: " + data.error); return; }
+  if (data.state === "done" || data.state === "stopped") {
+    setState(data.state);
+    if (!data.output) { hideResult(); return; }  // stopped before anything rendered
+    showResult(data, "");
     return;
   }
-  if ((data.state === "done" || data.state === "stopped") && data.output) {
-    const r = data.report || {};
-    const parts = r.parts || [];
-    const made = r.montages || 1, asked = r.requested || made;
-    setState(data.state === "done" ? "done" : "stopped");
-    $("result").style.display = "";
-    $("rsummary").textContent = (asked > made ? made + " of " + asked + " montages (footage used up)"
-      : made + " montage" + (made > 1 ? "s" : "")) +
-      " \\u00b7 " + (r.clips || 0) + " clips \\u00b7 " + (r.duration || 0) + "s of video";
-    const box = $("players");
-    box.textContent = "";
-    (data.outputs || []).forEach((url, i) => {
-      const part = parts[i] || {};
-      const name = decodeURIComponent(url.split("/").pop().split("?")[0]);
-      const card = document.createElement("div");
-      card.className = "montage";
-      const head = document.createElement("div");
-      head.className = "mtitle";
-      head.textContent = "montage " + (part.montage || i + 1) +
-        (part.of > 1 ? " of " + part.of : "") + " \\u00b7 " + name;
-      const meta = document.createElement("div");
-      meta.className = "muted";
-      meta.textContent = [(part.clips ? part.clips + " clip" + (part.clips > 1 ? "s" : "") : ""),
-        (part.duration ? part.duration.toFixed(1) + "s" : ""), (part.label || "")]
-        .filter(Boolean).join(" \\u00b7 ");
-      const v = document.createElement("video");
-      v.controls = true; v.preload = "metadata"; v.src = url;
-      const a = document.createElement("a");
-      a.href = url; a.download = ""; a.textContent = "download " + name;
-      card.append(head, meta, v, a);
-      const edit = document.createElement("button");
-      edit.textContent = "Edit clips\u2026";
-      edit.title = "drop clips that do not fit and render a new file";
-      edit.style.marginTop = "8px";
-      edit.onclick = () => toggleEditor(part.edl || "", card);
-      card.append(edit);
-      box.append(card);
-    });
-  } else { setState("ready"); }
+  // nothing running and nothing finished in this session: the build the server remembers
+  if (data.last) { setState("ready"); showResult(data.last, "last build \u00b7 "); return; }
+  hideResult();
+  setState("ready");
 }
 
 // A finished montage's clips: tick what does not fit, rebuild as a new file.
@@ -1463,6 +1567,17 @@ function renderMonths() {
   });
 }
 
+// Each day row wears the state its own sweep reached: queued, building, done, failed,
+// stopped or skipped. The status poll carries the map; the rows only paint it.
+function paintDays() {
+  document.querySelectorAll(".dayrow").forEach((row) => {
+    const state = dayStates[row.getAttribute("data-day")] || "";
+    const el = row.querySelector(".dstate");
+    el.textContent = state;
+    el.dataset.state = state;
+  });
+}
+
 function renderDays() {
   const el = $("days");
   el.textContent = "";
@@ -1480,7 +1595,8 @@ function renderDays() {
   el.append(head);
   lib.days.forEach((d) => {
     const row = document.createElement("div");
-    row.className = "row";
+    row.className = "row dayrow";
+    row.setAttribute("data-day", d.day);
     const text = document.createElement("span");
     text.className = "muted";
     text.textContent = d.day + " - " + d.total + " video(s), " + d.vertical + "V/" + d.horizontal +
@@ -1489,9 +1605,12 @@ function renderDays() {
     btn.className = "daybtn";
     btn.textContent = "Day montage";
     btn.onclick = () => buildDate("day", d.day);
-    row.append(btn, text);
+    const when = document.createElement("span");
+    when.className = "muted dstate";
+    row.append(btn, text, when);
     el.append(row);
   });
+  paintDays();
   syncActions();
 }
 

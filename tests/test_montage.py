@@ -596,6 +596,17 @@ class GuiPageTest(unittest.TestCase):
         self.assertIn('id="cachebadge"', gui.PAGE)
         self.assertIn('hidden = !(data.total && !data.probed)', gui.PAGE)
 
+    def test_a_finished_build_is_drawn_again_after_a_reload(self):
+        self.assertIn('id="result"', gui.PAGE)
+        self.assertIn("function showResult(data, prefix)", gui.PAGE)
+        self.assertIn("if (data.last)", gui.PAGE)  # the saved record, when nothing just ran
+        self.assertIn("last build", gui.PAGE)
+
+    def test_each_day_row_carries_the_sweep_state_for_it(self):
+        self.assertIn("function paintDays()", gui.PAGE)
+        self.assertIn('row.className = "row dayrow"', gui.PAGE)
+        self.assertIn("data.days || {}", gui.PAGE)  # the status poll's map, not a second one
+
 
 class TrimTest(unittest.TestCase):
     def _timeline(self, folder: Path, name: str = "2020-05_spread") -> str:
@@ -1636,6 +1647,143 @@ class JobTimerTest(unittest.TestCase):
         self.assertIn('id="timer"', gui.PAGE)
         self.assertIn("timerText", gui.PAGE)
         self.assertIn("data.montage", gui.PAGE)
+
+
+class LastBuildTest(unittest.TestCase):
+    """A finished build outlives the page reload -- and the server restart behind it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.video = self.folder / "video"
+        self.video.mkdir()
+        patcher = mock.patch.multiple(gui, LAST_FILE=self.folder / "last.json",
+                                      VIDEO_DIR=self.video)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def publish(self, names=("2025-11-03_day.mp4",), state="done"):
+        for name in names:
+            (self.video / name).write_bytes(b"x")
+        parts = [{"label": "2025-11-03", "montage": i + 1, "of": len(names), "clips": 4,
+                  "duration": 30.0, "target": 30.0, "output": name}
+                 for i, name in enumerate(names)]
+        job = gui.Job()
+        job._publish(parts, list(names), len(names), len(names), state)
+        return job
+
+    def test_a_finished_build_is_saved_and_read_back_after_a_restart(self):
+        self.publish()
+        self.assertTrue((self.folder / "last.json").is_file())
+        reloaded = gui.Job()  # the page loading after the server was restarted
+        reloaded.last = gui._read_last()
+        last = reloaded.snapshot()["last"]
+        self.assertEqual(last["report"]["clips"], 4)
+        self.assertEqual(len(last["outputs"]), 1)
+        self.assertTrue(last["outputs"][0].startswith("/output/2025-11-03_day.mp4?v="))
+
+    def test_a_stop_before_anything_rendered_keeps_the_build_that_did(self):
+        self.publish()
+        self.publish(names=(), state="stopped")
+        self.assertEqual(gui._read_last()["outputs"], ["2025-11-03_day.mp4"])
+
+    def test_a_saved_build_whose_file_is_gone_is_not_offered(self):
+        job = self.publish()
+        (self.video / "2025-11-03_day.mp4").unlink()
+        self.assertIsNone(job.snapshot()["last"])
+        reloaded = gui.Job()
+        reloaded.last = gui._read_last()
+        self.assertIsNone(reloaded.snapshot()["last"])
+
+    def test_a_record_the_page_did_not_write_is_ignored(self):
+        record = self.folder / "last.json"
+        for junk in ("{half a record", "[1, 2]", "3", '{"report": 1}', '{"report": {}}'):
+            record.write_text(junk)
+            self.assertIsNone(gui._read_last(), junk)
+
+    def test_only_the_two_fields_the_page_draws_are_kept(self):
+        (self.folder / "last.json").write_text(
+            '{"report": {"clips": 2}, "outputs": ["a.mp4", 7], "finished": 12}')
+        self.assertEqual(gui._read_last(), {"report": {"clips": 2}, "outputs": ["a.mp4"]})
+
+
+class DaySweepTest(unittest.TestCase):
+    """Each day in the dates panel says where its own build stands while a sweep runs."""
+
+    def days(self, *days):
+        jobs = [{"sources": ["a.mp4"], "cfg": {}, "out": Path(f"{day}.mp4"),
+                 "timeline": Path(f"{day}.edl.json"), "day": day, "label": day}
+                for day in days]
+        job = gui.Job()
+        job._begin()
+        with job.lock:
+            job.days = {j["day"]: "queued" for j in jobs}
+        return job, jobs
+
+    def report(self):
+        return {"montages": 1, "requested": 1,
+                "parts": [{"montage": 1, "clips": 3, "duration": 30.0, "target": 30.0,
+                           "output": "one.mp4", "edl": "one.edl.json"}]}
+
+    def run_sweep(self, job, jobs, answers):
+        """Drive the sweep with a scripted agent.run: a value returns, an exception raises."""
+        steps, seen = iter(answers), []
+
+        def run(*_args, **_kwargs):
+            seen.append(dict(job.snapshot()["days"]))  # what the panel shows mid-build
+            step = next(steps)
+            if isinstance(step, Exception):
+                raise step
+            return self.report()
+
+        with mock.patch.object(gui.agent, "run", side_effect=run), \
+                mock.patch.object(gui, "_write_last"):
+            job._work(jobs, None)
+        return seen
+
+    def test_each_day_is_marked_until_its_build_is_done(self):
+        job, jobs = self.days("2025-11-03", "2025-11-04")
+        seen = self.run_sweep(job, jobs, [None, None])
+        self.assertEqual(seen[0], {"2025-11-03": "building", "2025-11-04": "queued"})
+        self.assertEqual(seen[1], {"2025-11-03": "done", "2025-11-04": "building"})
+        self.assertEqual(job.snapshot()["days"],
+                         {"2025-11-03": "done", "2025-11-04": "done"})
+
+    def test_a_failed_day_stops_the_sweep_and_the_rest_are_skipped(self):
+        job, jobs = self.days("2025-11-03", "2025-11-04", "2025-11-05")
+        self.run_sweep(job, jobs, [None, ValueError("encoder died")])
+        self.assertEqual(job.snapshot()["days"], {"2025-11-03": "done",
+                                                   "2025-11-04": "failed",
+                                                   "2025-11-05": "skipped"})
+        self.assertEqual(job.snapshot()["state"], "error")
+
+    def test_a_stopped_sweep_says_so_on_the_day_it_was_on(self):
+        job, jobs = self.days("2025-11-03", "2025-11-04")
+        self.run_sweep(job, jobs, [gui.Cancelled()])
+        self.assertEqual(job.snapshot()["days"], {"2025-11-03": "stopped",
+                                                   "2025-11-04": "skipped"})
+
+    def test_a_split_run_builds_the_same_day_twice_before_it_is_done(self):
+        job, jobs = self.days("2025-11-03", "2025-11-03")
+        seen = self.run_sweep(job, jobs, [None, None])
+        self.assertEqual(seen[1], {"2025-11-03": "building"})  # the other half is still due
+        self.assertEqual(job.snapshot()["days"], {"2025-11-03": "done"})
+
+
+class DayJobTest(unittest.TestCase):
+    """A date job names the day it builds, so a sweep can report each one separately."""
+
+    def picks(self, *days):
+        return [{"day": day, "path": f"{day}-{i}.mp4"} for i, day in enumerate(days)]
+
+    def test_a_day_job_carries_its_day_and_a_month_spread_carries_none(self):
+        one = gui._date_job(self.picks("2025-11-03", "2025-11-03"), "2025-11-03", "day",
+                            "any", 2, None, {})
+        self.assertEqual(one["day"], "2025-11-03")
+        month = gui._date_job(self.picks("2025-11-03", "2025-11-07"), "2025-11", "spread",
+                              "any", 2, None, {})
+        self.assertIsNone(month["day"])
 
 
 class SourceSafetyTest(unittest.TestCase):
