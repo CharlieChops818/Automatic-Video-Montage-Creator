@@ -610,6 +610,10 @@ class GuiPageTest(unittest.TestCase):
         self.assertIn('id="rnote"', gui.PAGE)
         self.assertIn("(r.failed || [])", gui.PAGE)
 
+    def test_the_open_month_comes_back_with_its_day_marks(self):
+        self.assertIn('localStorage.setItem(MONTH_KEY, lib.month || "")', gui.PAGE)
+        self.assertIn("if (openMonth) scanLibrary(openMonth);", gui.PAGE)
+
     def test_each_day_row_carries_the_sweep_state_for_it(self):
         self.assertIn("function paintDays()", gui.PAGE)
         self.assertIn('row.className = "row dayrow"', gui.PAGE)

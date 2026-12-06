@@ -1482,6 +1482,7 @@ function setOrient(value) {
 
 // The settings survive a refresh: every field is written back to localStorage.
 const SAVED = "montage.inputs";
+const MONTH_KEY = "montage.month";  // the month the dates panel had open, for a reload
 const FIELDS = ["path", "libroot", "deep", "maxclips", "videos", "split",
                 "target", "persource", "mindur", "maxdur", "montages", "asr", "laugh",
                 "orient", "music"];
@@ -1570,6 +1571,7 @@ async function scanLibrary(month) {
     const data = await res.json();
     if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
     lib = data;
+    try { localStorage.setItem(MONTH_KEY, lib.month || ""); } catch (err) { /* no storage */ }
     $("cachebadge").hidden = !(data.total && !data.probed);  // nothing probed: the cache answered
     renderMonths();
     renderDays();
@@ -1676,6 +1678,10 @@ renderSel();
 checkEnv();
 scan($("path").value || "");
 poll();
+// The month the dates panel had open comes back with its days and their sweep marks.
+let openMonth = "";
+try { openMonth = localStorage.getItem(MONTH_KEY) || ""; } catch (err) { /* no storage */ }
+if (openMonth) scanLibrary(openMonth);  // it reports a missing folder itself
 </script>
 </body></html>
 """
