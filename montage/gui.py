@@ -314,9 +314,12 @@ class Scan:
             return {"phase": "probing", "done": self.done, "total": self.total}
 
 
-def library_view(root_text, month: str | None = None, orientation: str = "any",
+def library_view(root_text, months=None, orientation: str = "any",
                  progress=None) -> dict:
     """Months and days with counts, for the Dates panel.
+
+    ``months`` is the panel's ticked months -- one, several, or none for the newest -- and
+    ``days`` are the days those months hold together, oldest first.
 
     ``progress`` gets one call per file the first scan has to probe, so the page can draw
     a bar while it waits for the reply.
@@ -325,18 +328,19 @@ def library_view(root_text, month: str | None = None, orientation: str = "any",
     lib = library.Library(progress=progress)
     entries = lib.entries(roots)
     probed = lib.probed  # 0 when the cache answered every file
-    months = library.month_summary(entries, orientation)
-    if not months:
-        return {"roots": roots, "total": 0, "months": [], "month": None, "days": [],
+    held = library.month_summary(entries, orientation)
+    if not held:
+        return {"roots": roots, "total": 0, "months": [], "picked": [], "days": [],
                 "date_sources": {}, "probed": probed}
-    wanted = library.parse_month(month) if month else months[-1]["month"]
-    table = library.census(entries, month=wanted, orientation=orientation).get(wanted, {})
+    wanted = library.parse_months(months) if months else [held[-1]["month"]]
+    table = library.census(entries, orientation=orientation)
     days = [{"day": day, "total": row["total"], "vertical": row["vertical"],
              "horizontal": row["horizontal"] + row["square"],
              "ready": library.day_ready(row["total"]),  # so the page never holds the rule
              "minutes": round(row["duration"] / 60, 1)}
-            for day, row in sorted(table.items())]
-    return {"roots": roots, "total": len(entries), "months": months, "month": wanted,
+            for month in wanted for day, row in table.get(month, {}).items()]
+    days.sort(key=lambda row: row["day"])
+    return {"roots": roots, "total": len(entries), "months": held, "picked": wanted,
             "days": days, "date_sources": library.dates_summary(entries), "probed": probed}
 
 
@@ -345,15 +349,18 @@ DATE_MODES = ("day", "month", "days")  # the three ways the dates panel asks for
 DAYS_KEEP = 2
 
 
-def ready_days(entries: list[dict], month: str, orientation: str = "any") -> list[str]:
-    """The month's days worth a day montage, oldest first.
+def ready_days(entries: list[dict], months, orientation: str = "any") -> list[str]:
+    """The days worth a day montage in one month or several, oldest first.
 
     The panel's own rule -- it prints "day-ready" for these: at least three videos. A thinner
     day is still buildable by its own button, which forces the check, but "every ready day"
     never sweeps one up.
     """
-    days = library.by_day(entries, month, orientation)
-    return [day for day, items in sorted(days.items()) if library.day_ready(len(items))]
+    ready: set[str] = set()
+    for month in library.parse_months(months):
+        days = library.by_day(entries, month, orientation)
+        ready |= {day for day, items in days.items() if library.day_ready(len(items))}
+    return sorted(ready)
 
 
 def _date_job(picks: list[dict], stem: str, suffix: str, orientation: str,
@@ -384,28 +391,31 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
 
     music = _music(payload.get("music"))
 
-    wanted = str(payload.get("orientation") or "any")
+    orient = str(payload.get("orientation") or "any")
     split = bool(payload.get("split"))
-    orientations = ["vertical", "horizontal"] if split else [wanted]
+    orientations = ["vertical", "horizontal"] if split else [orient]
     per_source = _int(payload.get("per_source"), 2, 1, 50)
     target = float(payload.get("target") or 0) or None
     videos = _int(payload.get("videos"), 8, 1, 100)
     max_clips = _int(payload.get("max_clips"), 10, 1, 200)
 
+    # the ticked months, parsed once: a day build names its day instead
+    wanted = library.parse_months(payload.get("months") or payload.get("month") or "") \
+        if mode != "day" else []
     jobs: list[dict] = []
     for orientation in orientations:
         try:
             if mode == "days":  # one job per ready day: the press that used to be 20 presses
-                month = library.parse_month(str(payload.get("month") or ""))
-                ready = ready_days(entries, month, orientation)
+                ready = ready_days(entries, wanted, orientation)
                 if not ready:
-                    raise ValueError(f"no day in {month} has at least {library.DAY_READY} videos")
+                    raise ValueError(f"no day in {' + '.join(wanted)} has at least "
+                                     f"{library.DAY_READY} videos")
                 for day in ready:
                     picks = pick.day_picks(entries, day, max_clips=max_clips,
                                            orientation=orientation, force=True)
                     jobs.append(_date_job(picks, day, "day" if not split else orientation,
                                           orientation, per_source, target, payload))
-                log(f"ready days {orientation}: {len(ready)} job(s) for {month}")
+                log(f"ready days {orientation}: {len(ready)} job(s) for {' + '.join(wanted)}")
                 continue
             if mode == "day":
                 day = library.parse_day(str(payload.get("date") or ""))
@@ -415,10 +425,9 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
                 jobs.append(_date_job(picks, day, orientation if split else "day",
                                       orientation, per_source, target, payload))
             else:
-                month = library.parse_month(str(payload.get("month") or ""))
-                picks = pick.month_spread(entries, month, videos=videos,
+                picks = pick.month_spread(entries, wanted, videos=videos,
                                           orientation=orientation)
-                jobs.append(_date_job(picks, month, orientation if split else "spread",
+                jobs.append(_date_job(picks, wanted[0], orientation if split else "spread",
                                       orientation, per_source, target, payload))
         except ValueError as exc:
             if not split:
@@ -426,7 +435,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
             log(f"{orientation}: {exc}")
             continue
     if not jobs:
-        raise ValueError(f"nothing to build for {payload.get('date') or payload.get('month')}")
+        raise ValueError(f"nothing to build for {payload.get('date') or ', '.join(wanted)}")
     return jobs, music
 
 
@@ -1002,18 +1011,18 @@ PAGE = """<!doctype html>
     <input id="libroot" type="text" style="flex:1;min-width:200px" placeholder="folders to scan for dates (semicolon separated)">
     <button onclick="scanLibrary()">Scan library</button>
   </div>
-  <div class="muted" style="margin-top:6px">Days marked day-ready can be cut on their own. Spread picks 5-31 files across the month.</div>
+  <div class="muted" style="margin-top:6px">Click a month to tick it: the days below are the ticked months' days together. Spread cuts 5-31 files across them, and a day marked day-ready can be cut on its own.</div>
   <div id="months" class="list"></div>
   <div class="dates">
     <div id="days" class="list"></div>
     <div id="dateacts">
       <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
-      <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day this month marks day-ready">Build all ready days</button>
+      <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day-ready day of the ticked months">Build all ready days</button>
     </div>
   </div>
   <div class="fields" style="margin-top:12px">
     <label>clips/day<input id="maxclips" type="number" value="10" min="1" max="40"></label>
-    <label>videos/month<input id="videos" type="number" value="8" min="5" max="31"></label>
+    <label>videos/montage<input id="videos" type="number" value="8" min="5" max="31"></label>
   </div>
   <div class="row" style="margin-top:10px">
     <label class="muted"><input id="split" type="checkbox"> split vertical / horizontal</label>
@@ -1069,20 +1078,24 @@ const $ = (id) => document.getElementById(id);
 const sel = new Map();  // path -> { rel, size }: the ticked files and how big each one is
 let cur = { path: "", parent: "", dirs: [], videos: [], deep: true };
 let orient = "any";
-let lib = { root: "", month: null, months: [], days: [], total: 0 };
+let lib = { picked: [], months: [], days: [], total: 0 };
 const mb = (n) => (n / 1048576).toFixed(1) + " MB";
 const human = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : mb(n));
 const setState = (t) => { $("state").textContent = t; };
 let working = false;  // a build or a probe owns the pipeline: nothing else may start
-let readyDays = 0;    // day-ready days in the open month
+let readyDays = 0;    // day-ready days in the ticked months
 let dayStates = {};   // day -> the sweep's state for it, from the last status poll
+
+// The ticked months the scan actually found: a tick outlives a folder that is gone.
+const tickedHere = () => (lib.picked || []).filter(
+  (month) => (lib.months || []).some((m) => m.month === month));
 
 // Every control that starts work goes off together, so a second build can never start
 // behind the first; each keeps its own reason to be off when nothing is running.
 function syncActions() {
   $("run").disabled = working || $("run").dataset.blocked === "1";
   $("random").disabled = working;
-  $("spread").disabled = working || !lib.month;
+  $("spread").disabled = working || !tickedHere().length;
   $("alldays").disabled = working || !readyDays;
   document.querySelectorAll(".daybtn").forEach((btn) => { btn.disabled = working; });
 }
@@ -1499,7 +1512,7 @@ function setOrient(value) {
 
 // The settings survive a refresh: every field is written back to localStorage.
 const SAVED = "montage.inputs";
-const MONTH_KEY = "montage.month";  // the month the dates panel had open, for a reload
+const MONTH_KEY = "montage.month";  // the months ticked in the dates panel, for a reload
 const FIELDS = ["path", "libroot", "deep", "maxclips", "videos", "split",
                 "target", "persource", "mindur", "maxdur", "montages", "asr", "laugh",
                 "orient", "music"];
@@ -1566,12 +1579,16 @@ async function selectFolder() {
   saveInputs();
 }
 
-async function scanLibrary(month) {
+// The months ticked in the list are scanned together: their days come back as one list.
+async function scanLibrary(months) {
   const root = $("libroot").value.trim() || $("path").value.trim();
   if (!root) { $("planinfo").textContent = "type a folder to scan"; return; }
-  $("planinfo").textContent = "scanning" + (month ? " " + month : "") + "... the first scan probes every file";
+  const wanted = months || [];
+  const label = wanted.join(" + ");
+  $("planinfo").textContent = "scanning" + (label ? " " + label : "") + "... the first scan probes every file";
   const url = "/api/library?path=" + encodeURIComponent(root) +
-    "&orientation=" + encodeURIComponent(orient) + (month ? "&month=" + encodeURIComponent(month) : "");
+    "&orientation=" + encodeURIComponent(orient) +
+    (wanted.length ? "&months=" + encodeURIComponent(wanted.join(",")) : "");
   $("stop").disabled = false;
   // Probing is the slow half and the reply only lands when it is done, so the bar is fed by
   // the status polled beside the request; a build's own poll keeps the bar while it runs.
@@ -1588,7 +1605,7 @@ async function scanLibrary(month) {
     const data = await res.json();
     if (!res.ok) { $("planinfo").textContent = data.error || "scan failed"; return; }
     lib = data;
-    try { localStorage.setItem(MONTH_KEY, lib.month || ""); } catch (err) { /* no storage */ }
+    try { localStorage.setItem(MONTH_KEY, (lib.picked || []).join(",")); } catch (err) { /* no storage */ }
     $("cachebadge").hidden = !(data.total && !data.probed);  // nothing probed: the cache answered
     renderMonths();
     renderDays();
@@ -1602,22 +1619,47 @@ async function scanLibrary(month) {
   }
 }
 
+// A tick outlives the footage it was made for -- the folder removed, or on a drive that is
+// not plugged in -- so a ticked month the scan did not find keeps its row and says so,
+// rather than naming a month no row admits to and leaving the days list to explain it.
 function renderMonths() {
   const el = $("months");
   el.textContent = "";
-  if (!lib.months || !lib.months.length) {
+  const picked = lib.picked || [];
+  const held = lib.months || [];
+  const rows = held.map((m) => ({ ...m, here: true })).concat(
+    picked.filter((month) => !held.some((m) => m.month === month))
+      .map((month) => ({ month, here: false })));
+  rows.sort((a, b) => (a.month < b.month ? -1 : 1));
+  if (!rows.length) {
     const none = document.createElement("div");
     none.className = "muted"; none.textContent = "no videos found";
     el.append(none); return;
   }
-  lib.months.forEach((m) => {
+  rows.forEach((m) => {
     const row = document.createElement("div");
     row.className = "dir";
-    row.textContent = (m.month === lib.month ? "[x] " : "[ ] ") + m.month + " - " + m.total +
-      " videos, " + m.days + " days, " + m.vertical + "V/" + m.horizontal + "H";
-    row.onclick = () => scanLibrary(m.month);
+    const on = picked.includes(m.month);
+    row.textContent = (on ? "[x] " : "[ ] ") + m.month + (m.here
+      ? " - " + m.total + " videos, " + m.days + " days, " +
+        m.vertical + "V/" + m.horizontal + "H"
+      : " - no footage in this scan");
+    row.title = m.here
+      ? (on ? "ticked: click to leave this month out" : "click to add this month")
+      : "ticked, but nothing here is from this month: click to leave it out";
+    row.onclick = () => toggleMonth(m.month);
     el.append(row);
   });
+}
+
+// Ticking a month adds its days to the list below, so a spread or a ready-day sweep can
+// span several months. The last tick stays: a scan needs a month, and dropping it would
+// only scan the newest one and tick that.
+function toggleMonth(month) {
+  const now = lib.picked || [];
+  const next = now.includes(month) ? now.filter((m) => m !== month) : [...now, month].sort();
+  if (!next.length) return;
+  scanLibrary(next);
 }
 
 // Each day row wears the state its own sweep reached: queued, building, done, failed,
@@ -1634,17 +1676,20 @@ function paintDays() {
 function renderDays() {
   const el = $("days");
   el.textContent = "";
-  $("spread").hidden = !lib.month;  // no month scanned, nothing to spread
-  $("alldays").hidden = !lib.month;
-  if (!lib.month) return;
-  $("spread").textContent = "Spread across " + lib.month;
+  const here = tickedHere();  // only the ticked months the scan found have days to show
+  $("spread").hidden = !here.length;  // nothing with footage, nothing to spread
+  $("alldays").hidden = !here.length;
+  if (!here.length) return;
+  const label = here.join(" + ");
+  $("spread").textContent = "Spread across " +
+    (here.length > 1 ? here.length + " months" : label);
   // the server marks which days are day-ready, so the page never holds the rule
   readyDays = (lib.days || []).filter((d) => d.ready).length;
   $("alldays").textContent = readyDays
     ? "Build " + readyDays + " ready day" + (readyDays === 1 ? "" : "s") : "No ready days";
   const head = document.createElement("div");
   head.className = "muted";
-  head.textContent = lib.month + " - " + lib.days.length + " day(s) with footage";
+  head.textContent = label + " - " + lib.days.length + " day(s) with footage";
   el.append(head);
   lib.days.forEach((d) => {
     const row = document.createElement("div");
@@ -1670,7 +1715,7 @@ function renderDays() {
 async function buildDate(mode, day) {
   const payload = {
     mode, roots: [$("libroot").value.trim() || $("path").value.trim()],
-    date: day || null, month: lib.month || null,
+    date: day || null, months: lib.picked || [],
     orientation: orient, split: $("split").checked,
     videos: Number($("videos").value), max_clips: Number($("maxclips").value),
     ...outputSize(), per_source: Number($("persource").value),
@@ -1695,10 +1740,10 @@ renderSel();
 checkEnv();
 scan($("path").value || "");
 poll();
-// The month the dates panel had open comes back with its days and their sweep marks.
-let openMonth = "";
-try { openMonth = localStorage.getItem(MONTH_KEY) || ""; } catch (err) { /* no storage */ }
-if (openMonth) scanLibrary(openMonth);  // it reports a missing folder itself
+// The months the dates panel had ticked come back with their days and their sweep marks.
+let openMonths = "";
+try { openMonths = localStorage.getItem(MONTH_KEY) || ""; } catch (err) { /* no storage */ }
+if (openMonths) scanLibrary(openMonths.split(",").filter(Boolean));  // it reports a missing folder itself
 </script>
 </body></html>
 """
@@ -1735,7 +1780,7 @@ class Handler(BaseHTTPRequestHandler):
                 SCAN.begin()  # the page polls status while this probe runs
                 try:
                     view = library_view(query.get("path", [""])[0],
-                                        query.get("month", [None])[0],
+                                        query.get("months", [""])[0],
                                         query.get("orientation", ["any"])[0],
                                         progress=SCAN.step)
                 finally:

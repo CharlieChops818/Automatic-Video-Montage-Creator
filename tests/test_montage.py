@@ -417,6 +417,15 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(library.excluded(Path("DJI_0001.MP4"), skips=("dji_*",)), "skip dji_*")
         self.assertIsNone(library.excluded(Path("DJI_0001.MP4")))
 
+    def test_a_request_can_name_one_month_or_several(self):
+        self.assertEqual(library.parse_months("2026-11"), ["2026-11"])
+        self.assertEqual(library.parse_months("2026-11, 2026-10"), ["2026-10", "2026-11"])
+        self.assertEqual(library.parse_months(["2026-12", "2026-11", ""]),
+                         ["2026-11", "2026-12"])
+        for bad in ("", None, [""]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                library.parse_months(bad)
+
     def test_month_and_day_must_be_real_calendar_values(self):
         self.assertEqual(library.parse_month("2026-11"), "2026-11")
         self.assertEqual(library.parse_day("2026-11-08"), "2026-11-08")
@@ -610,9 +619,10 @@ class GuiPageTest(unittest.TestCase):
         self.assertIn('id="rnote"', gui.PAGE)
         self.assertIn("(r.failed || [])", gui.PAGE)
 
-    def test_the_open_month_comes_back_with_its_day_marks(self):
-        self.assertIn('localStorage.setItem(MONTH_KEY, lib.month || "")', gui.PAGE)
-        self.assertIn("if (openMonth) scanLibrary(openMonth);", gui.PAGE)
+    def test_the_ticked_months_come_back_with_their_day_marks(self):
+        self.assertIn('localStorage.setItem(MONTH_KEY, (lib.picked || []).join(","))', gui.PAGE)
+        self.assertIn('if (openMonths) scanLibrary(openMonths.split(",").filter(Boolean));',
+                      gui.PAGE)
 
     def test_each_day_row_carries_the_sweep_state_for_it(self):
         self.assertIn("function paintDays()", gui.PAGE)
@@ -850,13 +860,65 @@ class GuiDatesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gui.date_config({"mode": "week", "roots": [td], "date": "2026-11-08"})
 
+    def test_the_view_returns_the_days_of_every_ticked_month(self):
+        entries = ([_clip(f"/v/a{i}.mp4", "2026-10-03", f"{8 + i:02d}:00:00") for i in range(2)]
+                   + [_clip(f"/v/b{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00")
+                      for i in range(2)])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                both = gui.library_view(td, "2026-10,2026-11")
+                one = gui.library_view(td, "2026-11")
+        self.assertEqual([d["day"] for d in both["days"]], ["2026-10-03", "2026-11-08"])
+        self.assertEqual(both["picked"], ["2026-10", "2026-11"])
+        self.assertEqual(one["picked"], ["2026-11"])
+        self.assertEqual([d["day"] for d in one["days"]], ["2026-11-08"])
+
+    def test_a_ticked_month_with_no_footage_keeps_its_tick_and_adds_no_days(self):
+        entries = [_clip(f"/v/b{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00") for i in range(2)]
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                view = gui.library_view(td, "2026-10,2026-11")
+        self.assertEqual(view["picked"], ["2026-10", "2026-11"])  # the tick stands
+        self.assertEqual([m["month"] for m in view["months"]], ["2026-11"])  # nothing from it
+        self.assertEqual([d["day"] for d in view["days"]], ["2026-11-08"])
+
+    def test_a_spread_can_cover_several_ticked_months(self):
+        entries = ([_clip(f"/v/oct{i}.mp4", "2026-10-03", f"{9 + i:02d}:00:00") for i in range(4)]
+                   + [_clip(f"/v/nov{i}.mp4", "2026-11-08", f"{9 + i:02d}:00:00")
+                      for i in range(4)])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, _ = gui.date_config({"mode": "month", "roots": [td], "videos": 6,
+                                           "months": ["2026-10", "2026-11"]})
+        self.assertEqual(len(jobs), 1)  # one montage across both, not one per month
+        self.assertEqual({Path(s).name[:3] for s in jobs[0]["sources"]}, {"oct", "nov"})
+        self.assertEqual(Path(jobs[0]["out"]).name, "2026-10_2026-11_spread.mp4")
+
+    def test_the_ready_day_sweep_can_span_ticked_months(self):
+        entries = ([_clip(f"/v/a{i}.mp4", "2026-10-03", f"{8 + i:02d}:00:00") for i in range(3)]
+                   + [_clip(f"/v/b{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00")
+                      for i in range(3)]
+                   + [_clip("/v/c.mp4", "2026-11-09", "08:00:00")])
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, _ = gui.date_config({"mode": "days", "roots": [td], "max_clips": 4,
+                                           "months": "2026-10,2026-11"})
+        self.assertEqual([Path(job["out"]).name for job in jobs],
+                         ["2026-10-03_day.mp4", "2026-11-08_day.mp4"])
+
+    def test_the_dates_panel_ticks_several_months_for_one_spread(self):
+        self.assertIn("toggleMonth", gui.PAGE)
+        self.assertIn("months: lib.picked || []", gui.PAGE)  # the ticks reach the build
+        self.assertIn("&months=", gui.PAGE)                  # and the scan
+        self.assertIn("no footage in this scan", gui.PAGE)   # a tick outlives its footage
+
     def test_library_view_summarises_months_and_days(self):
         with tempfile.TemporaryDirectory() as td:
             entries = [_clip(f"/v/{i}.mp4", "2026-11-08") for i in range(6)]
             with mock.patch.object(library.Library, "entries", return_value=entries):
                 view = gui.library_view(td)
         self.assertEqual(view["total"], 6)
-        self.assertEqual(view["month"], "2026-11")
+        self.assertEqual(view["picked"], ["2026-11"])  # nothing ticked: the newest month
         self.assertEqual(view["months"][0]["days"], 1)
         self.assertEqual(view["days"][0]["total"], 6)
         self.assertEqual(view["date_sources"]["filename"], 6)

@@ -70,11 +70,11 @@ def day_picks(entries: list[dict], day: str, max_clips: int = 10,
     return sorted(picks, key=lambda e: (e["time"], e["name"]))
 
 
-def month_spread(entries: list[dict], month: str, videos: int = 8,
+def month_spread(entries: list[dict], months, videos: int = 8,
                  min_videos: int = MIN_MONTH_VIDEOS, max_videos: int = MAX_MONTH_VIDEOS,
                  orientation: str = "any", seed: int = 0) -> list[dict]:
-    """`videos` picks dealt across the month's shooting days, one per day before seconds."""
-    month = library.parse_month(month)
+    """`videos` picks dealt across the shooting days of a month, or of several months."""
+    wanted = library.parse_months(months)
     videos = int(videos)
     if videos < min_videos:
         raise ValueError(f"a month recap wants at least {min_videos} videos")
@@ -82,8 +82,12 @@ def month_spread(entries: list[dict], month: str, videos: int = 8,
         raise ValueError(f"a month recap is capped at {max_videos} videos")
     if videos > WARN_ABOVE:
         log(f"{videos} videos: every extra file costs a full signals pass")
-    days = library.by_day(entries, month, orientation)
-    label = month if orientation in (None, "", "any") else f"{month} ({orientation})"
+    days: dict[str, list[dict]] = {}
+    for month in wanted:
+        days.update(library.by_day(entries, month, orientation))
+    label = " + ".join(wanted)
+    if orientation not in (None, "", "any"):
+        label = f"{label} ({orientation})"
     if not days:
         raise ValueError(f"no videos in {label}")
     rng = random.Random(seed)

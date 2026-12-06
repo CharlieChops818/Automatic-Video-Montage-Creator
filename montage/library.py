@@ -119,6 +119,15 @@ def parse_month(text: str) -> str:
         raise ValueError(f"month must look like 2026-11, not {text!r}") from exc
 
 
+def parse_months(value) -> list[str]:
+    """The months a request names: "2026-11", "2026-10,2026-11", or a list of either."""
+    items = value if isinstance(value, (list, tuple)) else str(value or "").split(",")
+    months = {parse_month(str(item)) for item in items if str(item).strip()}
+    if not months:
+        raise ValueError("pick a month to build from")
+    return sorted(months)
+
+
 def parse_day(text: str) -> str:
     try:
         return datetime.strptime((text or "").strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
