@@ -572,12 +572,80 @@ def _thumb(edl_name: str, clip_id: str) -> Path:
 LAST_FILE = CACHE_DIR / "last_build.json"  # the finished build a reload should still show
 
 
+def _narrowed(record: dict) -> dict | None:
+    """The record narrowed to the montages still on disk, counted again as they stand.
+
+    Each card keeps its own part, so a build whose first montage went shows the second one's
+    numbers. The record itself comes back when every file is still there, and None when the
+    disk holds none of them.
+    """
+    parts = record["report"].get("parts")
+    parts = parts if isinstance(parts, list) else []
+    alive = [(name, parts[i] if i < len(parts) and isinstance(parts[i], dict) else {})
+             for i, name in enumerate(record["outputs"]) if (VIDEO_DIR / name).is_file()]
+    if len(alive) == len(record["outputs"]):
+        return record  # nothing has gone: the record is used as it was saved
+    if not alive:
+        return None  # the folder holds none of it: the caller falls back
+    kept = [part for _, part in alive]
+    return {"report": {**record["report"],
+                       "clips": sum(int(part.get("clips") or 0) for part in kept),
+                       "duration": round(sum(float(part.get("duration") or 0.0)
+                                             for part in kept), 2),
+                       "target": round(sum(float(part.get("target") or 0.0)
+                                           for part in kept), 2),
+                       "montages": len(kept), "requested": len(kept), "parts": kept},
+            "outputs": [name for name, _ in alive],
+            "state": record["state"], "days": record["days"]}
+
+
+def _newest_on_disk(days: dict) -> dict | None:
+    """The freshest montage the folder still holds as a one-card record, or None if empty.
+
+    Its numbers come from the timeline saved beside it, so the card reads -- and edits --
+    like any other; a montage with no timeline beside it still shows, without that button.
+    """
+    newest = max(VIDEO_DIR.glob("*.mp4"), key=lambda path: path.stat().st_mtime, default=None)
+    if newest is None:
+        return None
+    timeline = JSON_DIR / f"{newest.stem}.edl.json"
+    try:
+        edl = edlmod.load(timeline)
+    except (OSError, ValueError):  # no timeline to read: the video alone is still a build
+        edl = {}
+    clips = len(edl.get("clips") or [])
+    part = {"label": "trimmed" if (edl.get("meta") or {}).get("trimmed") else "",
+            "montage": 1, "of": 1, "clips": clips,
+            "duration": edlmod.duration(edl),  # zero with no timeline to read
+            "target": float(edl.get("target") or 0.0),
+            "output": newest.name, "edl": str(timeline) if clips else ""}
+    return {"report": {"clips": clips, "duration": round(part["duration"], 2),
+                       "target": part["target"], "montages": 1, "requested": 1,
+                       "parts": [part], "failed": []},
+            "outputs": [newest.name], "state": "done", "days": days}
+
+
+def _present(record: dict | None) -> dict | None:
+    """The record as the disk still supports it, falling back to the newest montage there.
+
+    A file deleted outside the server used to leave the page a summary with no player behind
+    it. With nothing the record names left, the newest montage in the folder is shown
+    instead; an empty folder says None, and the page keeps its panel hidden.
+    """
+    if not record:
+        return None
+    narrowed = _narrowed(record)
+    return narrowed if narrowed is not None else _newest_on_disk(record["days"])
+
+
 def _read_last() -> dict | None:
     """The run this server finished last time: what it made, how it ended, and its days.
 
     A reload used to lose the result with the process: the montage stayed in montage_out
     while the page came back empty. Anything unexpected in the record is ignored rather
-    than breaking the status poll that reads it.
+    than breaking the status poll that reads it. Deleting a montage by hand leaves the
+    record stale, so what it still describes is settled here, and written back once: from
+    then on it names files that are there.
     """
     try:
         record = json.loads(LAST_FILE.read_text(encoding="utf-8"))
@@ -587,11 +655,15 @@ def _read_last() -> dict | None:
     if not isinstance(report, dict) or not isinstance(names, list):
         return None
     state, days = record.get("state"), record.get("days")
-    return {"report": report,
-            "outputs": [name for name in names if isinstance(name, str)],
-            # a record kept before the outcome was names it as finished, which it always was
-            "state": state if isinstance(state, str) else "done",
-            "days": days if isinstance(days, dict) else {}}
+    saved = {"report": report,
+             "outputs": [name for name in names if isinstance(name, str)],
+             # a record kept before the outcome was names it as finished, which it always was
+             "state": state if isinstance(state, str) else "done",
+             "days": days if isinstance(days, dict) else {}}
+    shown = _present(saved)
+    if shown is not None and shown is not saved:
+        _write_last(shown)  # the record heals once, then names files that are there
+    return shown
 
 
 def _write_last(record: dict) -> None:
@@ -850,6 +922,7 @@ class Job:
     def snapshot(self) -> dict:
         with self.lock:
             outputs = _output_urls(self.outputs)
+            self.last = _present(self.last)  # a file deleted under the open page heals here
             saved = _output_urls(self.last["outputs"]) if self.last else []
             # a saved build whose files have since gone is not a result worth showing
             last_view = ({"report": self.last["report"], "outputs": saved,

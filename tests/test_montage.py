@@ -740,6 +740,100 @@ class TrimTest(unittest.TestCase):
                 self.assertEqual(gui._edl_file(str(folder / name)).name, name)
 
 
+class StaleLastBuildTest(unittest.TestCase):
+    """A record whose montages were deleted outside the server settles to what is left."""
+
+    def _montage(self, folder: Path, name: str, clips: int = 3, age: float = 0.0) -> None:
+        """A finished montage: its video, the timeline beside it, and how long ago it was cut.
+
+        The source goes in a subfolder, so only finished montages are ``*.mp4`` in ``folder``.
+        """
+        src = folder / "src" / f"{name}.mp4"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(b"x")
+        edl = edlmod.build([{"src": str(src), "in": float(i), "out": i + 1.0}
+                            for i in range(clips)], 10.0)
+        edlmod.save(edl, folder / f"{name}.edl.json")
+        video = folder / f"{name}.mp4"
+        video.write_bytes(b"x")
+        when = time.time() - age
+        os.utime(video, (when, when))
+
+    def _record(self, folder: Path, *names: str, clips: int = 3) -> None:
+        parts = [{"label": "", "montage": i + 1, "of": len(names), "clips": clips,
+                  "duration": float(clips), "target": 10.0, "output": name,
+                  "edl": str(folder / f"{Path(name).stem}.edl.json")}
+                 for i, name in enumerate(names)]
+        (folder / "last_build.json").write_text(json.dumps({
+            "report": {"clips": clips * len(names), "duration": float(clips * len(names)),
+                       "target": 10.0, "montages": len(names), "requested": len(names),
+                       "parts": parts, "failed": []},
+            "outputs": list(names), "state": "done",
+            "days": {"2026-01-01": "done"}}), encoding="utf-8")
+
+    def _read(self, folder: Path) -> dict | None:
+        """Read the record as the server does, with every path it touches in one folder."""
+        with mock.patch.object(gui, "LAST_FILE", folder / "last_build.json"), \
+                mock.patch.object(gui, "VIDEO_DIR", folder), \
+                mock.patch.object(gui, "JSON_DIR", folder):
+            return gui._read_last()
+
+    def test_a_record_whose_files_are_all_there_is_used_as_it_was_saved(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / "2020-05_spread.mp4").write_bytes(b"x")
+            self._record(folder, "2020-05_spread.mp4", clips=99)  # unlike any timeline
+            shown = self._read(folder)
+        self.assertEqual(shown["report"]["clips"], 99)  # nothing missing: nothing recounted
+
+    def test_a_montage_deleted_under_the_record_names_the_newest_one_still_there(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._montage(folder, "2020-05_spread", age=60)
+            self._montage(folder, "2020-05_spread_v2", clips=4)  # the newer file, so the one shown
+            self._record(folder, "2020-05_spread_v9.mp4")
+            shown = self._read(folder)
+            self.assertEqual(shown["outputs"], ["2020-05_spread_v2.mp4"])
+            self.assertEqual(shown["report"]["clips"], 4)
+            self.assertEqual(shown["report"]["duration"], 4.0)
+            self.assertEqual(shown["days"], {"2026-01-01": "done"})  # the day marks survive
+            self.assertEqual(shown["report"]["parts"][0]["edl"],
+                             str(folder / "2020-05_spread_v2.edl.json"))  # still editable
+            # healed on disk too, so a restart does not have to work it out again
+            healed = json.loads((folder / "last_build.json").read_text(encoding="utf-8"))
+            self.assertEqual(healed["outputs"], ["2020-05_spread_v2.mp4"])
+
+    def test_a_montage_deleted_under_the_record_leaves_its_card_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._montage(folder, "2020-05_spread")
+            self._montage(folder, "2020-05_spread_v2", clips=4)
+            self._record(folder, "2020-05_spread.mp4", "2020-05_spread_v2.mp4")
+            (folder / "2020-05_spread_v2.mp4").unlink()  # its timeline is left behind
+            shown = self._read(folder)
+        self.assertEqual(shown["outputs"], ["2020-05_spread.mp4"])
+        self.assertEqual([p["output"] for p in shown["report"]["parts"]],
+                         ["2020-05_spread.mp4"])  # the remaining card keeps its own numbers
+        self.assertEqual(shown["report"]["montages"], 1)
+        self.assertEqual(shown["report"]["requested"], 1)  # no "1 of 2 montages" shortfall
+        self.assertEqual(shown["report"]["clips"], 3)  # not the dead card's four
+
+    def test_a_record_with_nothing_left_hides_the_panel(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._record(folder, "2020-05_spread_v9.mp4")  # an empty folder beside it
+            self.assertIsNone(self._read(folder))
+
+    def test_a_montage_with_no_timeline_beside_it_still_shows(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / "2020-05_spread_v9.mp4").write_bytes(b"x")  # no timeline to read
+            self._record(folder, "2020-05_spread_v2.mp4")
+            shown = self._read(folder)
+        self.assertEqual(shown["outputs"], ["2020-05_spread_v9.mp4"])
+        self.assertEqual(shown["report"]["parts"][0]["edl"], "")  # so nothing to edit
+
+
 class GuiDatesTest(unittest.TestCase):
     def test_pick_folder_returns_one_directory_and_does_not_reopen(self):
         root = mock.MagicMock()
@@ -1994,6 +2088,7 @@ class LastBuildTest(unittest.TestCase):
             self.assertIsNone(gui._read_last(), junk)
 
     def test_only_the_fields_the_page_draws_are_kept(self):
+        (self.video / "a.mp4").write_bytes(b"x")  # a montage the record can still offer
         (self.folder / "last.json").write_text(
             '{"report": {"clips": 2}, "outputs": ["a.mp4", 7], "finished": 12, '
             '"state": "error", "days": {"2025-11-11": "failed"}}')
@@ -2066,6 +2161,7 @@ class LastBuildTest(unittest.TestCase):
         self.assertEqual(len(old.snapshot()["days"]), 3)
 
     def test_the_next_run_cuts_a_record_that_holds_a_year_of_marks(self):
+        (self.video / "a.mp4").write_bytes(b"x")
         (self.folder / "last.json").write_text(json.dumps({
             "report": {"clips": 2}, "outputs": ["a.mp4"], "state": "done",
             "days": {f"2025-{month:02d}-10": "done" for month in range(1, 13)}}))
@@ -2075,6 +2171,7 @@ class LastBuildTest(unittest.TestCase):
         self.assertEqual(sorted(job.snapshot()["days"]), ["2025-11-10", "2025-12-10"])
 
     def test_a_record_kept_before_the_outcome_was_is_drawn_as_finished(self):
+        (self.video / "a.mp4").write_bytes(b"x")
         (self.folder / "last.json").write_text('{"report": {"clips": 2}, "outputs": ["a.mp4"]}')
         self.assertEqual(gui._read_last()["state"], "done")
 
