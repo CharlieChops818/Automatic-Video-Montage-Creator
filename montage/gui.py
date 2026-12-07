@@ -58,15 +58,16 @@ def classic_page() -> str:
     return (PACKAGE / "classic.html").read_text(encoding="utf-8")
 
 
-def _num(value, default: float, lo: float, hi: float) -> float:
+def _num(value, default: float, lo: float, hi: float | None = None) -> float:
     try:
         number = float(value)
     except (TypeError, ValueError):
         return default
-    return min(hi, max(lo, number))
+    number = max(lo, number)
+    return number if hi is None else min(hi, number)  # hi=None leaves the top open
 
 
-def _int(value, default: int, lo: int, hi: int) -> int:
+def _int(value, default: int, lo: int, hi: int | None = None) -> int:
     return int(round(_num(value, default, lo, hi)))
 
 
@@ -396,7 +397,7 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
     orientations = ["vertical", "horizontal"] if split else [orient]
     per_source = _int(payload.get("per_source"), 2, 1, 50)
     target = float(payload.get("target") or 0) or None
-    videos = _int(payload.get("videos"), 8, 1, 100)
+    videos = _int(payload.get("videos"), 0, 0) or None  # 0/blank: the whole pool of ticked months
     max_clips = _int(payload.get("max_clips"), 10, 1, 200)
 
     # the ticked months, parsed once: a day build names its day instead
@@ -1011,7 +1012,7 @@ PAGE = """<!doctype html>
     <input id="libroot" type="text" style="flex:1;min-width:200px" placeholder="folders to scan for dates (semicolon separated)">
     <button onclick="scanLibrary()">Scan library</button>
   </div>
-  <div class="muted" style="margin-top:6px">Click a month to tick it: the days below are the ticked months' days together. Spread cuts 5-31 files across them, and a day marked day-ready can be cut on its own.</div>
+  <div class="muted" style="margin-top:6px">Click a month to tick it: the days below are the ticked months' days together. Spread draws on every file they hold, and a day marked day-ready can be cut on its own.</div>
   <div id="months" class="list"></div>
   <div class="dates">
     <div id="days" class="list"></div>
@@ -1022,7 +1023,7 @@ PAGE = """<!doctype html>
   </div>
   <div class="fields" style="margin-top:12px">
     <label>clips/day<input id="maxclips" type="number" value="10" min="1" max="40"></label>
-    <label>videos/montage<input id="videos" type="number" value="8" min="5" max="31"></label>
+    <label>videos/montage<input id="videos" type="number" value="" min="0" placeholder="all" title="blank: every file the ticked months hold; a number narrows the pool"></label>
   </div>
   <div class="row" style="margin-top:10px">
     <label class="muted"><input id="split" type="checkbox"> split vertical / horizontal</label>

@@ -267,9 +267,9 @@ def main(argv=None) -> int:
     month = sub.add_parser("month", help="spread picks across a month for a recap")
     month.add_argument("roots", nargs="+")
     month.add_argument("--month", required=True, help="YYYY-MM")
-    month.add_argument("--videos", type=int, default=8,
-                       help=f"files to spread over the month ({pick.MIN_MONTH_VIDEOS}-"
-                            f"{pick.MAX_MONTH_VIDEOS}, default 8)")
+    month.add_argument("--videos", type=int, default=0,
+                       help="files to spread over the month (default: every file the months "
+                            f"hold; a number narrows the pool, at least {pick.MIN_MONTH_VIDEOS})")
     month.add_argument("--target", type=float, help="seconds (default: 5s per chosen file)")
     month.add_argument("--split-orientation", action="store_true", dest="split_orientation",
                        help="write one montage for vertical clips and one for horizontal")

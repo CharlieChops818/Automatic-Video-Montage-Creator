@@ -12,8 +12,7 @@ from . import library
 from .util import log
 
 MIN_MONTH_VIDEOS = 5
-MAX_MONTH_VIDEOS = 31
-WARN_ABOVE = 15
+WARN_ABOVE = 15  # past this, say what each extra file costs; it is not a limit
 SECONDS_PER_VIDEO = 5.0
 
 # A random montage: ten files drawn from those already scanned, six seconds from each. The
@@ -70,18 +69,19 @@ def day_picks(entries: list[dict], day: str, max_clips: int = 10,
     return sorted(picks, key=lambda e: (e["time"], e["name"]))
 
 
-def month_spread(entries: list[dict], months, videos: int = 8,
-                 min_videos: int = MIN_MONTH_VIDEOS, max_videos: int = MAX_MONTH_VIDEOS,
-                 orientation: str = "any", seed: int = 0) -> list[dict]:
-    """`videos` picks dealt across the shooting days of a month, or of several months."""
+def month_spread(entries: list[dict], months, videos: int | None = None,
+                 min_videos: int = MIN_MONTH_VIDEOS, orientation: str = "any",
+                 seed: int = 0) -> list[dict]:
+    """Picks for a recap across a month, or several: the whole pool unless a count narrows it.
+
+    Every file in the ticked months is a candidate, and availability is the only cap: the
+    duration target then decides how many clips the cut uses, so a longer montage can draw its
+    best moments from anywhere in those months instead of from a hand-picked handful. `videos`
+    is therefore a ceiling, not a required count -- leave it out (or pass 0) for the pool, or
+    name a smaller number to narrow a short recap. Past what the days hold it returns every
+    file, and the caller reports the count it actually got.
+    """
     wanted = library.parse_months(months)
-    videos = int(videos)
-    if videos < min_videos:
-        raise ValueError(f"a month recap wants at least {min_videos} videos")
-    if videos > max_videos:
-        raise ValueError(f"a month recap is capped at {max_videos} videos")
-    if videos > WARN_ABOVE:
-        log(f"{videos} videos: every extra file costs a full signals pass")
     days: dict[str, list[dict]] = {}
     for month in wanted:
         days.update(library.by_day(entries, month, orientation))
@@ -90,6 +90,14 @@ def month_spread(entries: list[dict], months, videos: int = 8,
         label = f"{label} ({orientation})"
     if not days:
         raise ValueError(f"no videos in {label}")
+    videos = int(videos or 0)
+    if videos <= 0:  # the whole pool: how many exist is the cap
+        return sorted((entry for day in sorted(days) for entry in days[day]),
+                      key=lambda e: (e["day"], e["time"], e["name"]))
+    if videos < min_videos:
+        raise ValueError(f"a month recap wants at least {min_videos} videos")
+    if videos > WARN_ABOVE:
+        log(f"{videos} videos: every extra file costs a full signals pass")
     rng = random.Random(seed)
     picks: list[dict] = []
     for day, take in _quota(sorted(days), days, videos).items():

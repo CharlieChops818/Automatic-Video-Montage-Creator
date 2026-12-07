@@ -555,9 +555,11 @@ class PickTest(unittest.TestCase):
         self.assertEqual(sum(1 for p in heavier if p["day"] == "2026-11-04"), 3)
         self.assertEqual(sum(1 for p in heavier if p["day"] == "2026-11-01"), 2)
 
-    def test_month_mode_accepts_the_raised_cap(self):
+    def test_month_mode_has_no_ceiling(self):
         entries = self._month({"2026-11-01": 16, "2026-11-02": 16})
         self.assertEqual(len(pick.month_spread(entries, "2026-11", videos=31)), 31)
+        # past what the days hold, a plan takes every file rather than being refused
+        self.assertEqual(len(pick.month_spread(entries, "2026-11", videos=90)), 32)
 
     def test_month_mode_is_reproducible_and_orientation_aware(self):
         entries = (self._month({"2026-11-01": 6, "2026-11-02": 6})
@@ -568,11 +570,21 @@ class PickTest(unittest.TestCase):
         vertical = pick.month_spread(entries, "2026-11", videos=6, orientation="vertical")
         self.assertEqual({p["orientation"] for p in vertical}, {"vertical"})
 
-    def test_month_mode_rejects_counts_outside_the_range(self):
+    def test_month_mode_offers_the_whole_pool_unless_narrowed(self):
         entries = self._month({"2026-11-01": 6, "2026-11-02": 6})
-        for videos in (4, 32):
-            with self.subTest(videos=videos), self.assertRaises(ValueError):
-                pick.month_spread(entries, "2026-11", videos=videos)
+        pool = pick.month_spread(entries, "2026-11")
+        self.assertEqual(len(pool), 12)  # every file, not a default handful
+        self.assertEqual(len({p["day"] for p in pool}), 2)
+        self.assertEqual([p["path"] for p in pick.month_spread(entries, "2026-11", videos=0)],
+                         [p["path"] for p in pool])
+        earlier = self._month({"2026-10-31": 4})
+        self.assertEqual(len(pick.month_spread(entries + earlier,
+                                               ["2026-10", "2026-11"])), 16)
+
+    def test_month_mode_refuses_a_thin_count(self):
+        entries = self._month({"2026-11-01": 6, "2026-11-02": 6})
+        with self.assertRaises(ValueError):
+            pick.month_spread(entries, "2026-11", videos=4)
         with self.assertRaises(ValueError):
             pick.month_spread(entries, "2026-12", videos=6)
 
@@ -780,6 +792,15 @@ class GuiDatesTest(unittest.TestCase):
         self.assertEqual(names, ["2026-11_vertical.mp4", "2026-11_horizontal.mp4"])
         self.assertEqual(jobs[0]["cfg"]["height"], 1920)
         self.assertEqual(jobs[1]["cfg"]["width"], 1920)
+
+    def test_date_config_spreads_the_whole_pool_without_a_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            entries = [_clip(f"/v/{i}.mp4", "2026-11-08", f"{8 + i:02d}:00:00")
+                       for i in range(6)]
+            with mock.patch.object(library.Library, "entries", return_value=entries):
+                jobs, _ = gui.date_config({"mode": "month", "roots": [td], "month": "2026-11"})
+        self.assertEqual(len(jobs[0]["sources"]), 6)
+        self.assertEqual(jobs[0]["cfg"]["target"], 30.0)
 
     def test_date_config_passes_the_montage_count(self):
         with tempfile.TemporaryDirectory() as td:
