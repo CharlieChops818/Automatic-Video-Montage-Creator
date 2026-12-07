@@ -1,24 +1,59 @@
 # Automatic Video Montage Editor
 
-Fork of [techie-ray/automatic-video-montage-editor](https://github.com/techie-ray/automatic-video-montage-editor).
-Two things live here:
+A local montage builder for a folder of phone or camera footage. It scans every clip once, scores
+the shots inside it on loudness, motion, speech and (optionally) laughter, picks the best moments
+under a duration budget, writes an editable timeline, then renders it with ffmpeg.
 
-* **`montage/` — highlight pipeline (current work).** Scans footage, scores every shot on loudness,
-motion, speech and (optionally) laughter, picks the best moments under a duration budget, writes an
-editable timeline, then renders it with ffmpeg.
-* **`main.py` — the original script (legacy).** Random slices plus random music; its docs follow below.
+It runs two ways, from the same `montage/` package: `python -m montage` on the command line, and
+`python -m montage gui` as a browser page served from your own machine. Footage is only ever
+read, and nothing leaves the computer.
 
 ## Quick start
 
 ```bash
 pip install -r requirements.txt        # numpy
-export PATH="$PWD/tools:$PATH"         # only if you fetched a portable ffmpeg
 python -m montage run ./samples --target 45 --music music/track.mp3 -o montage.mp4
 ```
 
 That prints a JSON report and writes the montage to `montage_out/video/<months>_montage.mp4`, with
 its timeline (every clip's in/out points, score, signals and transcript excerpt) in
 `montage_out/json/`. `-o` and `--edl` still write wherever you point them.
+
+## Running the GUI server
+
+There is no build step: the page is served by `montage/gui.py` with Python's own HTTP server, so
+running it means installing the one dependency and starting the module from the project folder
+(the one holding `montage/`).
+
+```bash
+pip install -r requirements.txt        # numpy; ffmpeg and ffprobe must be on PATH
+python -m montage gui
+```
+
+It prints `GUI at http://127.0.0.1:8765/ - Ctrl+C to stop`, opens that address in your default
+browser, and leaves the console for the pipeline's own log. Keep the console open while you
+work -- the page is a client of that process, so closing the window stops the server. Stop it
+with Ctrl+C when you are done; nothing is left running. It also checks `ffmpeg` and `ffprobe` at
+startup and warns if either is missing, since every build shells out to them.
+
+Options, all optional:
+
+* `--port 8766` -- another port when 8765 is taken; the URL it prints follows the port.
+* `--host 127.0.0.1` -- the default binds this machine only. Changing it exposes the page (and
+  with it the ability to read folders and start builds) to whatever can reach that address.
+* `--no-browser` -- start the server without opening a browser, for a shortcut or a restart
+  behind a page that is already open.
+
+In the page: *Choose folder...* or type a path and press *Scan library*; tick the months you
+want in the Dates panel; then use *Spread across month*, *Build N ready days*, a day's *Day
+montage*, or tick videos and press *Build montage*. Renders go to `montage_out/video/` and
+timelines to `montage_out/json/`; the scan cache is `cache/` beside `montage/`, whichever folder
+the server was started from (`MONTAGE_CACHE` or `--cache` moves it).
+
+Restarting is the only way to pick up changed code: Python imports the modules once at startup,
+and the page shows a *Running older code: ...* banner naming any file that changed since. Stop
+with Ctrl+C and run `python -m montage gui` again, between builds rather than mid-build, since a
+run in flight does not survive the restart.
 
 ## What gets written where
 
@@ -57,15 +92,13 @@ Useful `run` flags: `--goal "45s vertical reel"` (duration + orientation in plai
 
 ## Browser GUI
 
-```bash
-python -m montage gui          # opens http://127.0.0.1:8765
-```
+Started with `python -m montage gui` (see [Running the GUI server](#running-the-gui-server)).
+The page is served to this machine only by default, and reads paths on the machine running it.
 
 Browse to a folder, tick the videos (the scan lists **only video files**, and includes subfolders
 unless you untick that), use *Add all shown* to pull files from several folders, then *Build
 montage*. Progress streams into the page, the finished mp4 plays inline and is written to
-`montage_out/video/`, with its timeline in `montage_out/json/`. The server is bound to localhost
-and reads paths on the machine running it.
+`montage_out/video/`, with its timeline in `montage_out/json/`.
 
 *Choose videos…* opens the system file picker — on Windows, Explorer's dialog — in the process
 running the server, so picked videos land in the selection without typing their paths, from any
@@ -87,11 +120,14 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
 * **Day mode** uses one day's footage and refuses a day with fewer than 3 videos unless
   `--force`. Picks rotate through capture hours, so ten clips from a 36-clip day come from
   across the day rather than one burst.
-* **Month mode** deals 5-31 picks (`--videos`, default 8) across the month's shooting days: one
-  per day before any day gets a second, the rest to the days with the most footage. `--seed`
-  makes a plan reproducible. `--target` defaults to 5s per chosen file. The GUI hands the same
-  planner the list of ticked months, so a recap can cross a month boundary and is named by the
-  days its picks actually came from (`2025-10_2025-11_spread.mp4`).
+* **Month mode** draws on *every* file the month holds: availability is the only cap, and the
+  duration target decides how many of those files the cut uses, so a longer montage takes its
+  best moments from across the whole month. `--videos N` narrows that pool first (at least 5)
+  and deals N files across the shooting days: one per day before any day gets a second, the
+  rest to the days with the most footage. `--seed` makes a plan reproducible. `--target`
+  defaults to 5s per chosen file. The GUI hands the same planner the list of ticked months, so
+  a recap can cross a month boundary and is named by the days its picks actually came from
+  (`2025-10_2025-11_spread.mp4`).
 * **Capture order** -- after selection, day and month builds sort the chosen seconds by when
   they were shot (the file's place in the plan, then the moment inside it) before the timeline
   is written, so the cut plays the day, or the month's days, in sequence. A hand-picked
@@ -157,8 +193,8 @@ and the last one cannot be dropped, because a scan needs a month. A ticked month
 longer finds -- its folder deleted, or on a drive that is not plugged in -- keeps its row and says
 *no footage in this scan*, so a tick is only ever lost by clicking it.
 
-* *Spread across month* -- or *Spread across 2 months* -- deals the *videos* box's picks across the
-  ticked months' shooting days.
+* *Spread across month* -- or *Spread across 2 months* -- cuts from every file the ticked months
+  hold; a number in *videos/montage* narrows that pool first.
 * *Build N ready days* cuts every day of the ticked months with at least 3 videos in one press and
   carries on past a day that throws; each day row then wears its own state -- queued, building,
   done, failed, stopped, skipped.
@@ -203,30 +239,3 @@ Optional: `pip install faster-whisper "av<13"` for `--asr` (faster-whisper 1.2 c
 `pip install transformers torch` for `--laugh`.
 
 Tests: `python -m unittest discover -s tests -v` (the end-to-end test skips without ffmpeg).
-
----
-
-This python program automatically create a music video montage by extracting and combining randomly selected videos. You can specify the duration of the montage and the number of videos contained in the montage.
-
-See video demo at https://www.youtube.com/watch?v=eZiSFO_i9UM&ab_channel=techie_ray
-
-## PREREQUISITTES
-* Install moviepy (see https://pypi.org/project/moviepy/ for installation instructions)
-* A folder containing at least __10 video samples__ (mp4 format). You can have any number of video samples of any content __(VIDEO FOLDER)__ 
-* A folder containing your music samples (mp3 format). You can have any number of musics samples of any content __(MUSIC FOLDER)__
-* Make sure you save the main.py file into the same folder that contains the Video Folder and Music Folder __(PROJECT FOLDER)__
-
-## HOW TO RUN THE PROGRAM
-* In your command prompt, navigate to the Project Folder
-* The run command is: ```python main.py```
-* You can specify the number of samples and duration of montage (in seconds) by adding the arguments: ```python main.py --samples=10 --duration=20```
-  * In this example, the program will create a 20 second montage using 10 video samples. 
-  * If the ```--samples``` and ```--duration``` are not specified, the default will be 10 video samples and 10 seconds respectively. 
-  * __NOTE that the number of samples specified must be lower than or equal to the number of videos in the Video Folder.__ If you have less than 10 video samples in the Video Folder, then you can change the default samples value at line 49.
-  
-* On execution, the program will ask for the folder address (absolute path) of the Video Folder and the Music Folder. For example
-  * Enter folder address of video samples: ```C:\Users\Ray Sun\Desktop\tutorial\samples```
-  * Enter folder address of music samples: ```C:\Users\Ray Sun\Desktop\tutorial\music```
-* Depending on the specified duration, the program will then take around 1 minute to output the montage. The montage will be automatically saved in the Project Folder
- 
-
