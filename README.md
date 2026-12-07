@@ -10,14 +10,17 @@ read, and nothing leaves the computer.
 
 ## Quick start
 
+Point it at a folder of footage -- paths are read on this machine, subfolders included:
+
 ```bash
 pip install -r requirements.txt        # numpy
-python -m montage run ./samples --target 45 --music music/track.mp3 -o montage.mp4
+python -m montage run "D:\footage" --target 45 -o montage.mp4
 ```
 
-That prints a JSON report and writes the montage to `montage_out/video/<months>_montage.mp4`, with
-its timeline (every clip's in/out points, score, signals and transcript excerpt) in
-`montage_out/json/`. `-o` and `--edl` still write wherever you point them.
+Add `--music track.mp3` to mix music underneath. Without `-o` the montage lands in
+`montage_out/video/<months>_montage.mp4`; either way its timeline (every clip's in/out points,
+score, signals and transcript excerpt) goes to `montage_out/json/`, and `--edl` writes the
+timeline wherever you point it instead.
 
 ## Running the GUI server
 
@@ -48,7 +51,8 @@ In the page: *Choose folder...* or type a path and press *Scan library*; tick th
 want in the Dates panel; then use *Spread across month*, *Build N ready days*, a day's *Day
 montage*, or tick videos and press *Build montage*. Renders go to `montage_out/video/` and
 timelines to `montage_out/json/`; the scan cache is `cache/` beside `montage/`, whichever folder
-the server was started from (`MONTAGE_CACHE` or `--cache` moves it).
+the server was started from (`MONTAGE_CACHE` moves it -- the GUI takes only `--host`, `--port`
+and `--no-browser`; the CLI's date commands add `--cache`).
 
 Restarting is the only way to pick up changed code: Python imports the modules once at startup,
 and the page shows a *Running older code: ...* banner naming any file that changed since. Stop
