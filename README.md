@@ -222,9 +222,10 @@ longer finds -- its folder deleted, or on a drive that is not plugged in -- keep
 
 A finished montage has an *Edit clips...* panel: one row per cut, with a thumbnail, its source
 file and position, and a tick box. Ticking the cuts that do not fit the story and pressing
-*Rebuild without ticked clips* writes a new file -- `<name>_v2.mp4`, then `_v3`, and so on -- beside
-its own timeline, so the earlier cut is never overwritten. Thumbnails are cached in
-`cache/thumbs/`.
+*Rebuild without ticked clips* writes a new file -- `<name>_v2.mp4`, then `_v3`, and so on --
+beside its own timeline, so the earlier cut is never overwritten. Trimming a cut that was already
+trimmed carries on that same series, so the second pass is `<name>_v3.mp4`, not
+`<name>_v2_v2.mp4`. Thumbnails are cached in `cache/thumbs/`.
 
 *Random montage* (beside *Build montage*) draws ten files at random from those the folder has
 already had signals scanned for, takes six seconds from each and renders 60 s as

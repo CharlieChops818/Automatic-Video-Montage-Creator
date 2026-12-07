@@ -521,6 +521,11 @@ def clips_view(name: str) -> dict:
                       for i, c in enumerate(clips)]}
 
 
+# The ``_vN`` a trim gave a name, plus any numbers the old code stacked after it, so a trim
+# of ``spread_v2_v2`` heals back into the one series rather than growing it.
+TRIMMED = re.compile(r"(?:_v\d+)*_v(\d+)$")
+
+
 def trim_config(name: str, drop) -> tuple[dict, Path, Path]:
     """A finished timeline minus the ticked clips, as a new montage that never overwrites."""
     source = _edl_file(name)
@@ -535,12 +540,14 @@ def trim_config(name: str, drop) -> tuple[dict, Path, Path]:
     for index, clip in enumerate(kept):
         clip["id"] = f"c{index:02d}"
     stem = source.name.removesuffix(".edl.json")
-    number = 2
-    while ((VIDEO_DIR / f"{stem}_v{number}.mp4").exists()
-           or (JSON_DIR / f"{stem}_v{number}.edl.json").exists()):
+    seen = TRIMMED.search(stem)  # a trim of a trim is the next number: _v2 becomes _v3
+    base = stem[:seen.start()] if seen else stem
+    number = int(seen.group(1)) + 1 if seen else 2  # an untrimmed name starts at _v2
+    while ((VIDEO_DIR / f"{base}_v{number}.mp4").exists()
+           or (JSON_DIR / f"{base}_v{number}.edl.json").exists()):
         number += 1  # every rebuild is its own file: the earlier cuts stay untouched
-    out = VIDEO_DIR / f"{stem}_v{number}.mp4"
-    timeline = JSON_DIR / f"{stem}_v{number}.edl.json"
+    out = VIDEO_DIR / f"{base}_v{number}.mp4"
+    timeline = JSON_DIR / f"{base}_v{number}.edl.json"
     meta = dict(edl.get("meta") or {})
     meta["trimmed"] = f"dropped {len(clips) - len(kept)} clip(s) from {source.name}"
     return {**edl, "clips": kept, "meta": meta}, out, timeline

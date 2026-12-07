@@ -49,12 +49,14 @@ def prune_clips(folder: Path) -> int:
     keeps nothing between builds, and no cutoff ever touches a part that is used now, since
     using one resets its clock (see :func:`_part`).
     """
-    cutoff = time.time() - max(0.0, CLIP_TTL_HOURS) * 3600
+    cutoff = time.time() - CLIP_TTL_HOURS * 3600
     gone = freed = 0
     for path in folder.glob("*.mkv"):
         try:
             info = path.stat()
-            if info.st_mtime >= cutoff:
+            # a lease of zero keeps nothing, and the clock cannot say so: Windows resolves
+            # time.time() to 15 ms, so a part written inside that tick ties the cutoff
+            if CLIP_TTL_HOURS > 0 and info.st_mtime >= cutoff:
                 continue
             path.unlink()
         except OSError:  # another build's part, or one already gone

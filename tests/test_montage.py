@@ -709,6 +709,19 @@ class TrimTest(unittest.TestCase):
                 _, out, _ = gui.trim_config(name, ["c00"])
         self.assertEqual(out.name, "2020-05_spread_v3.mp4")
 
+    def test_a_trim_of_a_trim_carries_on_one_series(self):
+        """A second pass numbers v3, and a name the old code stacked heals into that series."""
+        # a first trim's cut, and the name the old code gave its second pass
+        for name in ("2020-05_spread_v2", "2020-05_spread_v2_v2"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                folder = Path(td)
+                self._timeline(folder, name)
+                with mock.patch.object(gui, "JSON_DIR", folder), \
+                        mock.patch.object(gui, "VIDEO_DIR", folder):
+                    _, out, timeline = gui.trim_config(f"{name}.edl.json", ["c00"])
+                self.assertEqual(out.name, "2020-05_spread_v3.mp4")
+                self.assertEqual(timeline.name, "2020-05_spread_v3.edl.json")
+
     def test_trim_refuses_nothing_ticked_everything_and_foreign_names(self):
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
