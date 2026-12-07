@@ -294,7 +294,7 @@ def run(sources, cfg: dict | None = None, goal: str | None = None,
         path = edlmod.save(edl, _round_path(timeline, index, rounds))
         log(f"timeline -> {path} ({edlmod.duration(edl):.1f}s)"
             + (f" [montage {index + 1}/{rounds}]" if rounds > 1 else ""))
-        output = (rendermod.render(edl, _round_path(out, index, rounds))
+        output = (rendermod.render(edl, _round_path(out, index, rounds), cache=cache)
                   if do_render else None)
         parts.append({
             "montage": index + 1,

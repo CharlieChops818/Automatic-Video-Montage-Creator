@@ -29,7 +29,7 @@ CHUNK = 256 * 1024  # a player wants a few kilobytes of a 46 MB montage, never t
 # estimate: one entry per file while it is scanned or read from the cache, one per clip
 # while it renders, and the round marker that says which montage is being cut.
 SCANNED = re.compile(r"(?:scanned|cached) (\d+)/(\d+):")
-RENDERED = re.compile(r"clip (\d+)/(\d+) rendered")
+RENDERED = re.compile(r"clip (\d+)/(\d+) (?:rendered|cached)")
 ROUND = re.compile(r"\[montage (\d+)/(\d+)\]")
 
 

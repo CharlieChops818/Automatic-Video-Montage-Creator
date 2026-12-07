@@ -70,6 +70,7 @@ montage_out/
   logs/                                                        GUI run logs
 cache/
   last_build.json          the GUI's last finished build, and which days a sweep built
+  clips/    <key>.mkv      normalised clips a rebuild can reuse, pruned on a timer
   json/
     probes/   <key>.json     one probe manifest per file (duration, dimensions, audio)
     signals/  <key>.json     one scan per file (windows, loudness, motion, words)
@@ -165,6 +166,15 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   clip and setting, so two settings never overwrite each other's scan. The log says which it did
   per file (`cached` / `scanned`) and totals it (`1641 file(s) (1641 cached, 0 decoded)`), so a
   build that reuses everything never looks like a re-scan.
+* **Clips, cached across edits** -- each clip's normalised copy (scaled, fps-locked, PCM
+  audio) is kept in `cache/clips/`, keyed by the source file, the seconds cut from it and the
+  encode settings. A trim, or a rebuild that drops a few clips, therefore reuses every part it
+  did not touch and pays only for the concatenate and the audio pass; the log marks each part
+  `rendered` or `cached`, and says how many came from the cache. Retention is a lease rather
+  than a size cap: a part no build has used for `MONTAGE_CLIP_CACHE_TTL` hours (default 168,
+  a week) is deleted at the start of the next render, and reusing one renews its clock, so
+  the folder holds the clips of montages still being worked on and not every one ever made.
+  `MONTAGE_CLIP_CACHE_TTL=0` keeps nothing between builds.
 * **One cache, wherever you run from** -- the cache root defaults to `<project>/cache`, not the
   shell's working directory, so a build started from another folder reads the same index instead
   of silently re-scanning the library; `MONTAGE_CACHE` moves it, and `--cache` overrides both.

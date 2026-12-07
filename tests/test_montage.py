@@ -1711,6 +1711,130 @@ class ProbeCacheTest(unittest.TestCase):
         self.assertTrue(second["has_audio"])
 
 
+class ClipCacheTest(unittest.TestCase):
+    """Normalised clips kept between builds, and the lease that stops the folder growing."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.src = self.root / "a.mp4"
+        self.src.write_bytes(b"x" * 64)
+        self.folder = self.root / "clips"
+        self.folder.mkdir()
+
+    def clip(self, at=0.0, dur=2.0):
+        return {"src": str(self.src), "in": at, "out": at + dur, "dur": dur}
+
+    def key(self, clip=None, w=320, h=240, fps=30, fit="pad", crf=20):
+        return rendermod._clip_key(clip or self.clip(), w, h, fps, fit, crf, "veryfast")
+
+    @staticmethod
+    def encode(clip, out, *args):
+        Path(out).write_bytes(b"part")
+
+    def part(self, at=0.0, crf=20):
+        clip = self.clip(at)
+        return rendermod._part(clip, self.folder, 320, 240, 30, "pad", crf, "veryfast")
+
+    def test_a_part_is_encoded_once_and_reused_after_it(self):
+        with mock.patch.object(rendermod, "_segment", side_effect=self.encode) as encode:
+            first, fresh = self.part()
+            second, again = self.part()
+        self.assertEqual((fresh, again), (True, False))
+        self.assertEqual((first, first.read_bytes()), (second, b"part"))
+        self.assertEqual(encode.call_count, 1)  # the second cut never called ffmpeg
+
+    def test_the_key_follows_the_clip_and_the_encode(self):
+        keys = {self.key(), self.key(self.clip(1.0)), self.key(crf=24),
+                self.key(w=1080, h=1920, fit="fill")}
+        self.assertEqual(len(keys), 4)
+        # both routes to a silent part cut the same file the same way: one part serves both
+        self.assertEqual(self.key({**self.clip(), "has_audio": False}),
+                         self.key({**self.clip(), "source_audio": False}))
+
+    def test_a_rewritten_source_is_a_new_part(self):
+        before = self.key()
+        self.src.write_bytes(b"y" * 128)
+        os.utime(self.src, (1_000_000, 1_000_000))
+        self.assertNotEqual(before, self.key())
+
+    def test_reusing_a_part_starts_its_lease_again(self):
+        with mock.patch.object(rendermod, "_segment", new=self.encode):
+            part, _ = self.part()
+        old = time.time() - 6 * 24 * 3600  # six days old: still inside the week
+        os.utime(part, (old, old))
+        with mock.patch.object(rendermod, "_segment",
+                               side_effect=AssertionError("encoded again")):
+            self.part()
+        self.assertGreater(part.stat().st_mtime, old + 3600)
+
+    def test_old_parts_go_and_recent_ones_stay(self):
+        now = time.time()
+        for name, days in (("old.mkv", 8), ("fresh.mkv", 1)):
+            path = self.folder / name
+            path.write_bytes(b"x")
+            os.utime(path, (now - days * 86400, now - days * 86400))
+        with mock.patch.object(rendermod, "log"):
+            self.assertEqual(rendermod.prune_clips(self.folder), 1)
+        self.assertEqual([p.name for p in self.folder.glob("*.mkv")], ["fresh.mkv"])
+
+    def test_a_zero_ttl_keeps_nothing_between_builds(self):
+        with mock.patch.object(rendermod, "_segment", new=self.encode):
+            part, _ = self.part()
+        with mock.patch.object(rendermod, "CLIP_TTL_HOURS", 0.0),                 mock.patch.object(rendermod, "log"):
+            self.assertEqual(rendermod.prune_clips(self.folder), 1)
+        self.assertFalse(part.exists())
+
+    def test_a_failed_encode_leaves_no_part_behind(self):
+        with mock.patch.object(rendermod, "_segment", side_effect=MontageError("boom")):
+            with self.assertRaises(MontageError):
+                self.part()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_a_cache_root_that_refuses_the_folder_says_so(self):
+        (self.root / "cache").mkdir()
+        (self.root / "cache" / "clips").write_text("not a folder")
+        with self.assertRaises(MontageError) as caught:
+            rendermod.clip_cache(self.root / "cache")
+        self.assertIn("clip cache", str(caught.exception))
+
+
+@unittest.skipUnless(have("ffmpeg") and have("ffprobe"), "ffmpeg/ffprobe not available")
+class RenderCacheTest(unittest.TestCase):
+    """A second render of the same timeline encodes nothing: every part is in the cache."""
+
+    def _source(self, path):
+        subprocess.run(["ffmpeg", "-v", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=3",
+                        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "3",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        str(path)], check=True, capture_output=True)
+
+    def test_the_second_render_reuses_every_part(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "v.mp4"
+            self._source(src)
+            edl = edlmod.build([{"src": str(src), "in": 0.0, "out": 1.5},
+                                {"src": str(src), "in": 1.5, "out": 3.0}],
+                               target=3.0,
+                               render_opts={"width": 160, "height": 120, "fps": 24})
+            lines = []
+            cache = Path(td) / "cache"
+            util.set_log_sink(lines.append)
+            try:
+                rendermod.render(edl, Path(td) / "one.mp4", cache=cache)
+                lines.clear()
+                rendermod.render(edl, Path(td) / "two.mp4", cache=cache)
+            finally:
+                util.set_log_sink(None)
+            self.assertTrue((Path(td) / "one.mp4").is_file())
+            self.assertTrue((Path(td) / "two.mp4").is_file())
+            self.assertEqual(len(list((cache / "clips").glob("*.mkv"))), 2)
+            self.assertIn("2 of 2 clip(s) reused from the clip cache", lines)
+            self.assertFalse([line for line in lines if line.endswith(" rendered")])
+
+
 class JobTimerTest(unittest.TestCase):
     """The build panel's run timer and estimate, read from the pipeline's own log lines."""
 
@@ -1739,6 +1863,13 @@ class JobTimerTest(unittest.TestCase):
                                    ("cached 5/10: b.mp4", 120.0)])["progress"]
         self.assertEqual((progress["phase"], progress["done"], progress["eta"]),
                          ("scanning", 5, 25))
+
+    def test_a_cached_part_still_moves_the_render_progress(self):
+        job = self.started()
+        progress = self.feed(job, [("clip 1/4 cached", 100.0),
+                                   ("clip 3/4 cached", 130.0)])["progress"]
+        self.assertEqual((progress["phase"], progress["done"], progress["total"]),
+                         ("rendering", 3, 4))
 
     def test_the_render_estimate_counts_the_montages_left(self):
         job = self.started()
