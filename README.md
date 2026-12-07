@@ -128,7 +128,10 @@ python -m montage month ./footage --month 2026-11 --videos 8 --split-orientation
   duration target decides how many of those files the cut uses, so a longer montage takes its
   best moments from across the whole month. `--videos N` narrows that pool first (at least 5)
   and deals N files across the shooting days: one per day before any day gets a second, the
-  rest to the days with the most footage. `--seed` makes a plan reproducible. `--target`
+  rest to the days with the most footage. The floor is the footage's, not the count's, so a
+  month -- or an orientation within it -- holding fewer than 5 files stops with that message
+  whether or not a number was named; the log's cost warning likewise names the files that
+  exist, not the number asked for. `--seed` makes a plan reproducible. `--target`
   defaults to 5s per chosen file. The GUI hands the same planner the list of ticked months, so
   a recap can cross a month boundary and is named by the days its picks actually came from
   (`2025-10_2025-11_spread.mp4`).

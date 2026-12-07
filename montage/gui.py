@@ -58,16 +58,18 @@ def classic_page() -> str:
     return (PACKAGE / "classic.html").read_text(encoding="utf-8")
 
 
-def _num(value, default: float, lo: float, hi: float | None = None) -> float:
+def _num(value, default: float, lo: float | None = None,
+         hi: float | None = None) -> float:
     try:
         number = float(value)
     except (TypeError, ValueError):
         return default
-    number = max(lo, number)
-    return number if hi is None else min(hi, number)  # hi=None leaves the top open
+    if lo is not None:
+        number = max(lo, number)
+    return number if hi is None else min(hi, number)  # None leaves that end open
 
 
-def _int(value, default: int, lo: int, hi: int | None = None) -> int:
+def _int(value, default: int, lo: int | None = None, hi: int | None = None) -> int:
     return int(round(_num(value, default, lo, hi)))
 
 
@@ -397,7 +399,11 @@ def date_config(payload: dict) -> tuple[list[dict], str | None]:
     orientations = ["vertical", "horizontal"] if split else [orient]
     per_source = _int(payload.get("per_source"), 2, 1, 50)
     target = float(payload.get("target") or 0) or None
-    videos = _int(payload.get("videos"), 0, 0) or None  # 0/blank: the whole pool of ticked months
+    undecided = payload.get("videos")
+    # only None or a blank string means every file; a typed 0 or -3 reaches the picker as
+    # typed, so the refusal can name it back instead of turning it into "all" or a clamp
+    blank = undecided is None or (isinstance(undecided, str) and not undecided.strip())
+    videos = None if blank else _int(undecided, 0)
     max_clips = _int(payload.get("max_clips"), 10, 1, 200)
 
     # the ticked months, parsed once: a day build names its day instead
@@ -1019,11 +1025,13 @@ PAGE = """<!doctype html>
     <div id="dateacts">
       <button id="spread" class="primary" hidden onclick="buildDate('month')">Spread across month</button>
       <button id="alldays" hidden onclick="buildDate('days')" title="one day montage for every day-ready day of the ticked months">Build all ready days</button>
+      <span id="poolinfo" class="muted"></span>
     </div>
   </div>
   <div class="fields" style="margin-top:12px">
     <label>clips/day<input id="maxclips" type="number" value="10" min="1" max="40"></label>
-    <label>videos/montage<input id="videos" type="number" value="" min="0" placeholder="all" title="blank: every file the ticked months hold; a number narrows the pool"></label>
+    <label>videos/montage<input id="videos" type="number" value="" min="5" placeholder="all" title="blank: every file the ticked months hold; 5 or more narrows the pool"></label>
+    <span id="vhint" class="muted"></span>
   </div>
   <div class="row" style="margin-top:10px">
     <label class="muted"><input id="split" type="checkbox"> split vertical / horizontal</label>
@@ -1085,18 +1093,30 @@ const human = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : mb
 const setState = (t) => { $("state").textContent = t; };
 let working = false;  // a build or a probe owns the pipeline: nothing else may start
 let readyDays = 0;    // day-ready days in the ticked months
+let poolFiles = 0;    // files those months hold: the spread's only real cap
 let dayStates = {};   // day -> the sweep's state for it, from the last status poll
 
 // The ticked months the scan actually found: a tick outlives a folder that is gone.
 const tickedHere = () => (lib.picked || []).filter(
   (month) => (lib.months || []).some((m) => m.month === month));
 
+// The spread's floor, mirrored from the server (pick.MIN_MONTH_VIDEOS): a blank box means
+// every file the months hold, so only a number can be too small.
+const VIDEOS_MIN = 5;
+function videosState() {
+  const raw = $("videos").value.trim();
+  if (!raw) return { blank: true, bad: false, n: 0 };
+  const n = Number(raw);
+  return { blank: false, bad: !Number.isFinite(n) || n < VIDEOS_MIN, n: n };
+}
+
 // Every control that starts work goes off together, so a second build can never start
 // behind the first; each keeps its own reason to be off when nothing is running.
 function syncActions() {
   $("run").disabled = working || $("run").dataset.blocked === "1";
   $("random").disabled = working;
-  $("spread").disabled = working || !tickedHere().length;
+  $("spread").disabled = working || !tickedHere().length || videosState().bad
+    || poolFiles < VIDEOS_MIN;
   $("alldays").disabled = working || !readyDays;
   document.querySelectorAll(".daybtn").forEach((btn) => { btn.disabled = working; });
 }
@@ -1663,6 +1683,26 @@ function toggleMonth(month) {
   scanLibrary(next);
 }
 
+// The cap a spread actually has, besides its button: how many files the ticked months hold,
+// and what the box will narrow that to. A too-small number is explained here, not by a build.
+function renderPool() {
+  const here = tickedHere();
+  poolFiles = (lib.days || []).reduce((sum, d) => sum + (d.total || 0), 0);
+  const state = videosState();
+  const thin = here.length > 0 && poolFiles < VIDEOS_MIN;  // server refuses these too
+  const bits = [];
+  if (here.length) bits.push(poolFiles + " file(s) in the ticked months");
+  if (here.length && !thin && !state.blank && !state.bad) {
+    bits.push(state.n < poolFiles ? "spread draws " + state.n
+                                  : "spread draws all of them");
+  }
+  $("poolinfo").textContent = bits.join(" - ");
+  $("vhint").textContent = thin
+    ? "a spread needs " + VIDEOS_MIN + " videos; these months hold " + poolFiles
+    : (state.bad ? "videos/montage: blank for every file, or " + VIDEOS_MIN + " or more" : "");
+  syncActions();
+}
+
 // Each day row wears the state its own sweep reached: queued, building, done, failed,
 // stopped or skipped. The status poll carries the map; the rows only paint it.
 function paintDays() {
@@ -1680,7 +1720,7 @@ function renderDays() {
   const here = tickedHere();  // only the ticked months the scan found have days to show
   $("spread").hidden = !here.length;  // nothing with footage, nothing to spread
   $("alldays").hidden = !here.length;
-  if (!here.length) return;
+  if (!here.length) { renderPool(); return; }
   const label = here.join(" + ");
   $("spread").textContent = "Spread across " +
     (here.length > 1 ? here.length + " months" : label);
@@ -1692,6 +1732,7 @@ function renderDays() {
   head.className = "muted";
   head.textContent = label + " - " + lib.days.length + " day(s) with footage";
   el.append(head);
+  renderPool();
   lib.days.forEach((d) => {
     const row = document.createElement("div");
     row.className = "row dayrow";
@@ -1714,11 +1755,16 @@ function renderDays() {
 }
 
 async function buildDate(mode, day) {
+  if (mode === "month" && (videosState().bad || poolFiles < VIDEOS_MIN)) {
+    renderPool();  // the hint says why, and no build is sent
+    return;
+  }
   const payload = {
     mode, roots: [$("libroot").value.trim() || $("path").value.trim()],
     date: day || null, months: lib.picked || [],
     orientation: orient, split: $("split").checked,
-    videos: Number($("videos").value), max_clips: Number($("maxclips").value),
+    videos: $("videos").value.trim() === "" ? null : Number($("videos").value),
+    max_clips: Number($("maxclips").value),
     ...outputSize(), per_source: Number($("persource").value),
     target: Number($("target").value) || null,
     music: $("music").value.trim(),
@@ -1733,6 +1779,7 @@ async function randomBuild() {
     ...outputSize(), music: $("music").value.trim() });
 }
 
+$("videos").addEventListener("input", () => { renderPool(); syncActions(); });
 document.addEventListener("input", saveInputs);
 document.addEventListener("change", saveInputs);
 window.addEventListener("focus", checkEnv);  // re-check stale code when you come back

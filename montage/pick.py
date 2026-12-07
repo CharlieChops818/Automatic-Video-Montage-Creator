@@ -70,16 +70,20 @@ def day_picks(entries: list[dict], day: str, max_clips: int = 10,
 
 
 def month_spread(entries: list[dict], months, videos: int | None = None,
-                 min_videos: int = MIN_MONTH_VIDEOS, orientation: str = "any",
-                 seed: int = 0) -> list[dict]:
+                 orientation: str = "any", seed: int = 0) -> list[dict]:
     """Picks for a recap across a month, or several: the whole pool unless a count narrows it.
 
     Every file in the ticked months is a candidate, and availability is the only cap: the
     duration target then decides how many clips the cut uses, so a longer montage can draw its
     best moments from anywhere in those months instead of from a hand-picked handful. `videos`
-    is therefore a ceiling, not a required count -- leave it out (or pass 0) for the pool, or
-    name a smaller number to narrow a short recap. Past what the days hold it returns every
-    file, and the caller reports the count it actually got.
+    is therefore a ceiling, not a required count -- leave it out (None) for the pool, or name a
+    smaller number to narrow a short recap. None is the only way to say "all files": 0 is a
+    count like any other and falls foul of the minimum below. Past what the days hold it returns
+    every file, and the caller reports the count it actually got.
+
+    The 5-video floor belongs to the footage, not to the count: a month or orientation holding
+    fewer files is refused whether or not a number was named, so leaving the box blank cannot
+    turn a 2-clip month into a "spread".
     """
     wanted = library.parse_months(months)
     days: dict[str, list[dict]] = {}
@@ -90,18 +94,25 @@ def month_spread(entries: list[dict], months, videos: int | None = None,
         label = f"{label} ({orientation})"
     if not days:
         raise ValueError(f"no videos in {label}")
-    videos = int(videos or 0)
-    if videos <= 0:  # the whole pool: how many exist is the cap
+    pool = sum(len(items) for items in days.values())
+    if pool < MIN_MONTH_VIDEOS:  # the floor is the footage's, with or without a count
+        raise ValueError(f"a month recap wants at least {MIN_MONTH_VIDEOS} videos; "
+                         f"{label} holds {pool}")
+    if videos is None:  # the whole pool: how many exist is the cap
+        if pool > WARN_ABOVE:  # the files that will be scanned, not a number asked for
+            log(f"{pool} files in the pool: every extra file costs a full signals pass")
         return sorted((entry for day in sorted(days) for entry in days[day]),
                       key=lambda e: (e["day"], e["time"], e["name"]))
-    if videos < min_videos:
-        raise ValueError(f"a month recap wants at least {min_videos} videos")
-    if videos > WARN_ABOVE:
-        log(f"{videos} videos: every extra file costs a full signals pass")
+    videos = int(videos)
+    if videos < MIN_MONTH_VIDEOS:  # said back as given: 0 and -3 are counts, not "all"
+        raise ValueError(f"a month recap wants at least {MIN_MONTH_VIDEOS} videos, "
+                         f"not {videos}")
     rng = random.Random(seed)
     picks: list[dict] = []
     for day, take in _quota(sorted(days), days, videos).items():
         picks.extend(_hour_spread(days[day], take, rng))
+    if len(picks) > WARN_ABOVE:  # what was drawn, which is less when the disk is thin
+        log(f"{len(picks)} files: every extra file costs a full signals pass")
     return sorted(picks, key=lambda e: (e["day"], e["time"], e["name"]))
 
 

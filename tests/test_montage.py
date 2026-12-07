@@ -575,16 +575,41 @@ class PickTest(unittest.TestCase):
         pool = pick.month_spread(entries, "2026-11")
         self.assertEqual(len(pool), 12)  # every file, not a default handful
         self.assertEqual(len({p["day"] for p in pool}), 2)
-        self.assertEqual([p["path"] for p in pick.month_spread(entries, "2026-11", videos=0)],
-                         [p["path"] for p in pool])
+        with self.assertRaises(ValueError):  # 0 is a count, not another way to say "all"
+            pick.month_spread(entries, "2026-11", videos=0)
         earlier = self._month({"2026-10-31": 4})
         self.assertEqual(len(pick.month_spread(entries + earlier,
                                                ["2026-10", "2026-11"])), 16)
 
+    def test_month_mode_enforces_the_minimum_on_the_footage_itself(self):
+        thin = self._month({"2026-11-01": 2})
+        for videos in (None, 0, 8):  # no count, 0, or a count the disk cannot meet
+            with self.subTest(videos=videos), self.assertRaises(ValueError) as raised:
+                pick.month_spread(thin, "2026-11", videos=videos)
+            self.assertIn("holds 2", str(raised.exception))
+
+    def test_the_cost_warning_names_the_files_that_exist(self):
+        entries = self._month({"2026-11-01": 20, "2026-11-02": 20})
+        with mock.patch.object(pick, "log") as said:  # the whole pool is the expensive path
+            pool = pick.month_spread(entries, "2026-11")
+        self.assertEqual(len(pool), 40)
+        said.assert_called_once_with(
+            "40 files in the pool: every extra file costs a full signals pass")
+        with mock.patch.object(pick, "log") as said:  # asks for 60, draws the 40 there are
+            picks = pick.month_spread(entries, "2026-11", videos=60)
+        self.assertEqual(len(picks), 40)
+        said.assert_called_once_with(
+            "40 files: every extra file costs a full signals pass")
+        with mock.patch.object(pick, "log") as said:  # a small pool costs nothing to warn about
+            pick.month_spread(self._month({"2026-11-01": 6}), "2026-11")
+        said.assert_not_called()
+
     def test_month_mode_refuses_a_thin_count(self):
         entries = self._month({"2026-11-01": 6, "2026-11-02": 6})
-        with self.assertRaises(ValueError):
-            pick.month_spread(entries, "2026-11", videos=4)
+        for videos in (4, 0, -3):  # a count under the floor, said back as it was given
+            with self.subTest(videos=videos), self.assertRaises(ValueError) as raised:
+                pick.month_spread(entries, "2026-11", videos=videos)
+            self.assertIn(f"at least 5 videos, not {videos}", str(raised.exception))
         with self.assertRaises(ValueError):
             pick.month_spread(entries, "2026-12", videos=6)
 
@@ -799,8 +824,21 @@ class GuiDatesTest(unittest.TestCase):
                        for i in range(6)]
             with mock.patch.object(library.Library, "entries", return_value=entries):
                 jobs, _ = gui.date_config({"mode": "month", "roots": [td], "month": "2026-11"})
+                blank, _ = gui.date_config({"mode": "month", "roots": [td],
+                                           "month": "2026-11", "videos": ""})
+                spaced, _ = gui.date_config({"mode": "month", "roots": [td],
+                                            "month": "2026-11", "videos": "  "})
+                with self.assertRaises(ValueError):  # 0 no longer means "every file"
+                    gui.date_config({"mode": "month", "roots": [td],
+                                     "month": "2026-11", "videos": 0})
+                with self.assertRaises(ValueError) as negative:
+                    gui.date_config({"mode": "month", "roots": [td],
+                                     "month": "2026-11", "videos": -3})
         self.assertEqual(len(jobs[0]["sources"]), 6)
         self.assertEqual(jobs[0]["cfg"]["target"], 30.0)
+        self.assertEqual(len(blank[0]["sources"]), 6)  # an empty box is the same as none
+        self.assertEqual(len(spaced[0]["sources"]), 6)  # and so is one holding only spaces
+        self.assertIn("not -3", str(negative.exception))  # typed value kept, not clamped
 
     def test_date_config_passes_the_montage_count(self):
         with tempfile.TemporaryDirectory() as td:
@@ -870,6 +908,20 @@ class GuiDatesTest(unittest.TestCase):
         self.assertIn('id="alldays"', gui.PAGE)
         self.assertIn("(d) => d.ready", gui.PAGE)  # the page reads the server's mark
         self.assertNotRegex(gui.PAGE, r"total\s*[<>]=?\s*\d")  # and re-derives nothing
+
+    def test_page_shows_the_pool_cap_and_refuses_a_thin_count(self):
+        page = gui.PAGE
+        self.assertIn('id="poolinfo"', page)  # the ticked months' file count, beside Spread
+        self.assertIn("file(s) in the ticked months", page)
+        self.assertIn('id="vhint"', page)
+        # the page's floor is the server's: blank means every file, a smaller number is refused
+        self.assertIn("const VIDEOS_MIN = " + str(pick.MIN_MONTH_VIDEOS) + ";", page)
+        self.assertIn("poolFiles < VIDEOS_MIN", page)  # a thin month is off before it is sent
+        self.assertIn("a spread needs ", page)
+        self.assertIn('$("videos").value.trim() === "" ? null', page)  # blank is sent as none
+        self.assertIn("!thin && !state.blank", page)  # and blank never reads as "draws 0"
+        self.assertIn('mode === "month" && (videosState().bad || poolFiles < VIDEOS_MIN)', page)
+        self.assertIn("videosState().bad", page)  # and the button is off before the press
 
     def test_date_config_rejects_a_bad_month_and_missing_folders(self):
         with tempfile.TemporaryDirectory() as td:
