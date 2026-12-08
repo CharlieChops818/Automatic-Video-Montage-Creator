@@ -508,15 +508,31 @@ def _edl_file(name: str) -> Path:
 
 
 def clips_view(name: str) -> dict:
-    """One finished timeline as the trim editor wants it: a numbered row per clip."""
+    """One finished timeline as the trim editor wants it: a numbered row per clip.
+
+    Each row also carries what a rebuild may use -- how long its source file is, and the cuts of
+    that file either side of it -- so the page can work out the length an edit will reach
+    without asking ffprobe itself. Sources are numbered rather than named: the page needs to
+    know which cuts share a file, not where the files are.
+    """
     path = _edl_file(name)
     edl = edlmod.load(path)
     clips = edl.get("clips") or []
     if not clips:
         raise ValueError(f"{name} has no clips")
+    ends = {}  # a file that is gone or unreadable can only promise up to its own last cut
+    for clip in clips:
+        ends[clip["src"]] = max(ends.get(clip["src"], 0.0), clip["out"])
+    for src in ends:
+        try:
+            ends[src] = _span(src) or ends[src]
+        except (ValueError, OSError, RuntimeError):
+            pass
+    index = {src: i for i, src in enumerate(sorted(ends))}
     return {"edl": path.name,
             "clips": [{"id": c["id"], "index": i + 1, "name": Path(c["src"]).name,
-                       "in": c["in"], "dur": c["dur"],
+                       "src": index[c["src"]], "in": c["in"], "out": c["out"],
+                       "dur": c["dur"], "span": ends[c["src"]],
                        "thumb": f"/thumb/{path.name}/{c['id']}.jpg"}
                       for i, c in enumerate(clips)]}
 
@@ -568,13 +584,14 @@ def _limits(clips: list[dict], clip: dict, span: float) -> tuple[float, float]:
     return low, high
 
 
+def _span(src: str) -> float:
+    """One source file's own length, from the probe cache when it is already there."""
+    return float((probemod.saved(src) or probemod.probe(src)).get("duration") or 0.0)
+
+
 def _spans(sources: set[str]) -> dict[str, float]:
     """Each source file's own length, from the probe cache when it is already there."""
-    spans = {}
-    for src in sources:
-        manifest = probemod.saved(src) or probemod.probe(src)
-        spans[src] = float(manifest.get("duration") or 0.0)
-    return spans
+    return {src: _span(src) for src in sources}
 
 
 def trim_config(name: str, drop, extend=None) -> tuple[dict, Path, Path]:
@@ -1639,13 +1656,33 @@ async function toggleEditor(edl, card) {
   rebuild.className = "primary";
   rebuild.textContent = "Rebuild as a new version";
   const drops = new Set();   // clip ids ticked away
-  const longer = new Map();  // clip id -> seconds asked for, never zero
+  const longer = new Map();  // clip id -> seconds asked for at each end, never both zero
+  const paints = [];         // every row's length line, so a tick repaints its neighbours too
+  // What the rebuild leaves a cut at each end: the file's own ends, and the remaining cuts of
+  // that file either side -- the same rule as the server's _limits, so the figure is what will
+  // render. A cut ticked away leaves its gap to the cuts beside it.
+  const room = (clip) => {
+    let low = 0, high = clip.span;
+    data.clips.forEach((other) => {
+      if (other === clip || other.src !== clip.src || drops.has(other.id)) return;
+      if (other.out <= clip.in + 1e-6) low = Math.max(low, other.out);
+      else if (other.in >= clip.out - 1e-6) high = Math.min(high, other.in);
+    });
+    return { start: Math.max(0, clip.in - low), end: Math.max(0, high - clip.out) };
+  };
+  const say = (clip, when) => {  // the length the rebuild will reach, not just what was asked
+    const asked = longer.get(clip.id), space = room(clip);
+    const gain = asked ? Math.min(asked.start, space.start) + Math.min(asked.end, space.end) : 0;
+    when.textContent = clock(clip.in) + " \u00b7 " + clip.dur.toFixed(1) + "s" +
+      (gain > 0 ? " \u2192 " + (clip.dur + gain).toFixed(1) + "s" : "");
+  };
   const sync = () => {
     const said = [];
     if (drops.size) said.push(drops.size + " to drop");
     if (longer.size) said.push(longer.size + " longer");
     count.textContent = said.length ? said.join(" \u00b7 ") : "nothing changed yet";
     rebuild.disabled = !said.length;
+    paints.forEach((paint) => paint());
   };
   data.clips.forEach((clip) => {
     const row = document.createElement("label");
@@ -1664,17 +1701,12 @@ async function toggleEditor(edl, card) {
     nm.className = "cname"; nm.textContent = clip.name; nm.title = clip.name;
     const when = document.createElement("span");
     when.className = "muted";
-    const say = (add) => {  // a ceiling, not a promise: the file and its neighbours can cut it
-      when.textContent = clock(clip.in) + " \u00b7 " + clip.dur.toFixed(1) + "s" +
-        (add ? " \u2192 up to " + (clip.dur + add).toFixed(1) + "s" : "");
-    };
     const exts = document.createElement("span");
     exts.className = "exts";
     const changed = () => {
       const asked = { start: Math.max(0, Number(exts.children[0].value) || 0),
                       end: Math.max(0, Number(exts.children[1].value) || 0) };
       if (asked.start || asked.end) longer.set(clip.id, asked); else longer.delete(clip.id);
-      say(asked.start + asked.end);
       sync();
     };
     const box = (side, hint) => {  // one box per end: the head and the tail are not alike
@@ -1686,10 +1718,11 @@ async function toggleEditor(edl, card) {
       el.oninput = changed;
       return el;
     };
-    const room = "as far as the file and the cuts beside it allow";
-    exts.append(box("start", "seconds to add before this cut, " + room),
-                box("end", "seconds to add after this cut, " + room));
-    say(0);
+    const limit = "as far as the file and the cuts beside it allow";
+    exts.append(box("start", "seconds to add before this cut, " + limit),
+                box("end", "seconds to add after this cut, " + limit));
+    paints.push(() => say(clip, when));
+    say(clip, when);
     row.append(tick, img, pos, nm, when, exts);
     list.append(row);
   });

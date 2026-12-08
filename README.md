@@ -229,9 +229,11 @@ trimmed carries on that same series, so the second pass is `<name>_v3.mp4`, not
 
 The two seconds boxes lengthen a cut that the scoring stopped too early: the first adds time
 before the cut, the second after it, and either can be left at 0. The row shows the length the
-two could reach (`1.8s → up to 3.8s`), and the rebuild writes the same `<name>_vN` pair. That
-figure is a ceiling, not a promise: the footage may cut the ask short, and the log says by how
-much. Each end keeps its own ask -- a side with no room stays where it is rather than borrowing
+rebuild will reach (`1.8s → 3.8s`), and the rebuild writes the same `<name>_vN` pair. That figure
+is measured, not estimated: the row knows how long the file is and where the cuts of it either
+side begin and end, so it stops short of what the footage cannot give -- and it moves when you
+tick a neighbouring cut away, since its gap is then free -- while the log names any ask that did
+not fit. Each end keeps its own ask -- a side with no room stays where it is rather than borrowing
 from the other, so lengthening the head never moves the tail -- and either way the cut is held
 inside what the source file holds and clear of the other cuts of that same file, so one moment
 never eats or repeats its neighbour. Only extended cuts are re-encoded -- their clip-cache parts

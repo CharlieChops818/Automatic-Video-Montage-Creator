@@ -685,6 +685,28 @@ class TrimTest(unittest.TestCase):
         self.assertEqual(view["clips"][0]["id"], "c00")
         self.assertEqual(view["clips"][0]["thumb"], f"/thumb/{name}/c00.jpg")
 
+    def test_clips_view_hands_the_page_the_room_each_cut_has(self):
+        """The page never asks ffprobe: it gets the file's length and each cut's own edges."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = self._timeline(folder)  # five 2s cuts of one file, end to end
+            with mock.patch.object(gui, "JSON_DIR", folder), \
+                    mock.patch.object(gui.probemod, "saved",
+                                      lambda path, cache=None: {"duration": 30.0}):
+                view = gui.clips_view(name)
+        row = view["clips"][2]
+        self.assertEqual((row["in"], row["out"], row["dur"]), (2.0, 4.0, 2.0))
+        self.assertEqual(row["span"], 30.0)  # the file runs on past the last cut
+        self.assertEqual({c["src"] for c in view["clips"]}, {0})  # one file, one number
+
+    def test_clips_view_gives_a_file_it_cannot_read_no_room_past_its_last_cut(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = self._timeline(folder)  # a 4-byte "mp4" no probe can read
+            with mock.patch.object(gui, "JSON_DIR", folder):
+                view = gui.clips_view(name)
+        self.assertEqual(view["clips"][-1]["span"], 6.0)  # the page promises nothing extra
+
     def test_trim_renumbers_drops_and_writes_a_new_v2_pair(self):
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
@@ -855,8 +877,11 @@ class ExtendTest(unittest.TestCase):
         self.assertIn('box("start"', gui.PAGE)
         self.assertIn('box("end"', gui.PAGE)
         self.assertIn("exts.children[0]", gui.PAGE)  # the head box, and its tail beside it
-        self.assertIn("clip.dur + add", gui.PAGE)
-        self.assertIn("up to ", gui.PAGE)  # the row gets a ceiling, since the ask can be cut
+        self.assertIn("const room = (clip) =>", gui.PAGE)  # the row counts the room, not the ask
+        self.assertIn("Math.min(asked.start, space.start)", gui.PAGE)
+        self.assertIn("clip.dur + gain", gui.PAGE)
+        self.assertNotIn("up to ", gui.PAGE)  # no ceiling left now the room is known
+        self.assertIn("paints.forEach((paint) => paint())", gui.PAGE)  # a drop repaints its neighbours
         self.assertIn("extend: Object.fromEntries(longer)", gui.PAGE)
 
 
