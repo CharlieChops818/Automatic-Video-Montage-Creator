@@ -740,6 +740,126 @@ class TrimTest(unittest.TestCase):
                 self.assertEqual(gui._edl_file(str(folder / name)).name, name)
 
 
+class ExtendTest(unittest.TestCase):
+    """Lengthening a cut from the edit panel: each end on its own, inside its own footage."""
+
+    def _timeline(self, folder: Path, clips=None) -> tuple[str, str]:
+        """A saved timeline whose one source is 30s long, unless the rows say otherwise."""
+        src = folder / "a.mp4"
+        src.write_bytes(b"x")
+        rows = clips if clips is not None else [{"src": str(src), "in": 5.0, "out": 7.0}]
+        name = edlmod.save(edlmod.build(rows, 10.0),
+                           folder / "2020-05_spread.edl.json").name
+        return name, str(src)
+
+    def _edit(self, folder: Path, name: str, src: str, extend: dict,
+              drop=(), span: float = 30.0):
+        """``trim_config`` with the file's length answered by the span rather than a probe."""
+        with mock.patch.object(gui, "JSON_DIR", folder), \
+                mock.patch.object(gui, "VIDEO_DIR", folder), \
+                mock.patch.object(gui, "_spans", return_value={src: span}):
+            return gui.trim_config(name, list(drop), extend)
+
+    def test_each_end_grows_by_what_was_asked_for_it(self):
+        for ask, want in (({"end": 3.0}, (5.0, 10.0, 5.0)),
+                          ({"start": 2.0}, (3.0, 7.0, 4.0)),
+                          ({"start": 1.0, "end": 1.0}, (4.0, 8.0, 4.0))):
+            with self.subTest(ask=ask), tempfile.TemporaryDirectory() as td:
+                folder = Path(td)
+                name, src = self._timeline(folder)
+                edl, _, _ = self._edit(folder, name, src, {"c00": ask})
+                clip = edl["clips"][0]
+                self.assertEqual((clip["in"], clip["out"], clip["dur"]), want)
+
+    def test_an_extension_is_the_same_series_and_note_as_a_trim(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder)
+            edl, out, timeline = self._edit(folder, name, src, {"c00": {"end": 1.0}})
+        self.assertEqual(out.name, "2020-05_spread_v2.mp4")  # the series a trim uses
+        self.assertEqual(timeline.name, "2020-05_spread_v2.edl.json")
+        self.assertEqual(edl["meta"]["trimmed"],
+                         "extended 1 clip(s) from 2020-05_spread.edl.json")
+
+    def test_a_side_with_no_room_does_not_borrow_from_the_other(self):
+        """A start asked for 3s of a file that begins 1s earlier gains 1s, and moves no tail."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = folder / "a.mp4"
+            src.write_bytes(b"x")
+            name = edlmod.save(edlmod.build([{"src": str(src), "in": 1.0, "out": 2.0}]),
+                               folder / "2020-05_spread.edl.json").name
+            edl, _, _ = self._edit(folder, name, str(src), {"c00": {"start": 3.0, "end": 3.0}},
+                                   span=4.0)
+        clip = edl["clips"][0]
+        self.assertEqual((clip["in"], clip["out"]), (0.0, 4.0))  # 1s of head, 2s of tail
+
+    def test_a_neighbouring_cut_and_the_files_end_hold_it_back(self):
+        """Two cuts of one file cannot grow into each other's seconds, nor past the file."""
+        rows = [{"src": "a.mp4", "in": 0.5, "out": 2.0}, {"src": "a.mp4", "in": 3.0, "out": 5.0}]
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder, [{**r, "src": str(folder / r["src"])}
+                                                for r in rows])
+            edl, _, _ = self._edit(folder, name, src,
+                                   {"c00": {"start": 4.0, "end": 4.0}, "c01": {"end": 4.0}},
+                                   span=6.0)
+        first, second = edl["clips"]
+        self.assertEqual((first["in"], first["out"]), (0.0, 3.0))  # stops at the next cut
+        self.assertEqual((second["in"], second["out"]), (3.0, 6.0))  # and at the file's end
+
+    def test_a_drop_frees_the_gap_for_both_neighbours_without_overlap(self):
+        """The live case: one cut gone, the cuts either side of it lengthened into its hole."""
+        rows = [{"in": 1.0, "out": 5.0}, {"in": 9.0, "out": 13.0}, {"in": 16.0, "out": 20.0}]
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder, [{**r, "src": str(folder / "a.mp4")}
+                                                for r in rows])
+            edl, _, _ = self._edit(folder, name, src,
+                                   {"c00": {"end": 6.0}, "c02": {"start": 4.0}},
+                                   drop=["c01"], span=30.0)
+        first, second = edl["clips"]
+        self.assertEqual((first["out"], second["in"]), (11.0, 12.0))  # the dropped cut's hole
+        self.assertLessEqual(first["out"], second["in"])  # and no second played twice
+
+    def test_a_dropped_neighbour_frees_the_gap_beside_it(self):
+        rows = [{"src": "a.mp4", "in": 0.5, "out": 2.0}, {"src": "a.mp4", "in": 3.0, "out": 5.0}]
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder, [{**r, "src": str(folder / r["src"])}
+                                                for r in rows])
+            edl, _, _ = self._edit(folder, name, src, {"c01": {"start": 2.0}},
+                                   drop=["c00"], span=6.0)
+        clip = edl["clips"][0]
+        self.assertEqual((clip["id"], clip["in"], clip["out"]), ("c00", 1.0, 5.0))
+
+    def test_an_edit_with_nothing_to_do_no_room_or_a_bad_ask_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = folder / "a.mp4"
+            src.write_bytes(b"x")
+            name = edlmod.save(edlmod.build([{"src": str(src), "in": 0.0, "out": 5.0}]),
+                               folder / "2020-05_spread.edl.json").name
+            for extend, drop in (({}, []),
+                                 ({"c00": {"start": 0, "end": 0}}, []),
+                                 ({"c00": 2.0}, []),  # a bare number names no end
+                                 ({"c00": {"end": -1}}, []),
+                                 ({"c00": {"end": "lots"}}, []),
+                                 ({"c99": {"end": 1}}, []),
+                                 ({"c00": {"end": 1}}, ["c00"]),
+                                 ({"c00": {"start": 1, "end": 1}}, [])):  # a 5s file, 0..5
+                with self.subTest(extend=extend, drop=drop), self.assertRaises(ValueError):
+                    self._edit(folder, name, str(src), extend, drop=drop, span=5.0)
+
+    def test_the_editor_offers_a_box_per_end(self):
+        self.assertIn('box("start"', gui.PAGE)
+        self.assertIn('box("end"', gui.PAGE)
+        self.assertIn("exts.children[0]", gui.PAGE)  # the head box, and its tail beside it
+        self.assertIn("clip.dur + add", gui.PAGE)
+        self.assertIn("up to ", gui.PAGE)  # the row gets a ceiling, since the ask can be cut
+        self.assertIn("extend: Object.fromEntries(longer)", gui.PAGE)
+
+
 class StaleLastBuildTest(unittest.TestCase):
     """A record whose montages were deleted outside the server settles to what is left."""
 

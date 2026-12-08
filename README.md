@@ -221,11 +221,23 @@ longer finds -- its folder deleted, or on a drive that is not plugged in -- keep
   cannot grow without limit.
 
 A finished montage has an *Edit clips...* panel: one row per cut, with a thumbnail, its source
-file and position, and a tick box. Ticking the cuts that do not fit the story and pressing
-*Rebuild without ticked clips* writes a new file -- `<name>_v2.mp4`, then `_v3`, and so on --
+file and position, a tick box, and a box for seconds. Tick the cuts that do not fit the story and
+press *Rebuild as a new version* to write a new file -- `<name>_v2.mp4`, then `_v3`, and so on --
 beside its own timeline, so the earlier cut is never overwritten. Trimming a cut that was already
 trimmed carries on that same series, so the second pass is `<name>_v3.mp4`, not
 `<name>_v2_v2.mp4`. Thumbnails are cached in `cache/thumbs/`.
+
+The two seconds boxes lengthen a cut that the scoring stopped too early: the first adds time
+before the cut, the second after it, and either can be left at 0. The row shows the length the
+two could reach (`1.8s → up to 3.8s`), and the rebuild writes the same `<name>_vN` pair. That
+figure is a ceiling, not a promise: the footage may cut the ask short, and the log says by how
+much. Each end keeps its own ask -- a side with no room stays where it is rather than borrowing
+from the other, so lengthening the head never moves the tail -- and either way the cut is held
+inside what the source file holds and clear of the other cuts of that same file, so one moment
+never eats or repeats its neighbour. Only extended cuts are re-encoded -- their clip-cache parts
+have new in/out points, every other part is reused -- and a cut with no room left anywhere keeps
+its length. Ticking a cut to drop and asking it for seconds at once is refused rather than
+guessed at.
 
 *Random montage* (beside *Build montage*) draws ten files at random from those the folder has
 already had signals scanned for, takes six seconds from each and renders 60 s as

@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent, edl as edlmod, library, pick, render as rendermod
+from . import agent, edl as edlmod, library, pick, probe as probemod, render as rendermod
 from .probe import VIDEO_EXT
 from .util import (CACHE_DIR, FFMPEG, FFPROBE, JSON_DIR, VIDEO_DIR, Cancelled, cancel,
                     cancel_clear, have, key as hashkey, log, run, set_log_sink)
@@ -524,19 +524,109 @@ def clips_view(name: str) -> dict:
 # The ``_vN`` a trim gave a name, plus any numbers the old code stacked after it, so a trim
 # of ``spread_v2_v2`` heals back into the one series rather than growing it.
 TRIMMED = re.compile(r"(?:_v\d+)*_v(\d+)$")
+MAX_EXTEND = 30.0  # one clip of one edit, in seconds: past this the ask is a new montage
 
 
-def trim_config(name: str, drop) -> tuple[dict, Path, Path]:
-    """A finished timeline minus the ticked clips, as a new montage that never overwrites."""
+def _lengthened(clip: dict, start: float, end: float,
+                low: float, high: float) -> tuple[float, float]:
+    """The cut's in/out moved outward by what each end asked for, where the footage allows.
+
+    Each end keeps its own ask: a side with no room left stays where it is instead of
+    borrowing from the other, so lengthening the head never moves the tail.
+    """
+    head = clip["in"] - min(start, max(0.0, clip["in"] - low))
+    tail = clip["out"] + min(end, max(0.0, high - clip["out"]))
+    return round(head, 3), round(tail, 3)
+
+
+def _sides(asked, clip_id) -> tuple[float, float]:
+    """What one clip was asked to gain at its start and at its end, in seconds."""
+    if not isinstance(asked, dict):
+        raise ValueError(f"clip {clip_id}: ask per end with start and/or end, not {asked!r}")
+    sides = []
+    for side in ("start", "end"):
+        try:
+            seconds = float(asked.get(side) or 0.0)
+        except (TypeError, ValueError):
+            raise ValueError(f"clip {clip_id} {side}: {asked.get(side)!r} is not seconds")
+        if seconds < 0:
+            raise ValueError(f"clip {clip_id} {side}: seconds cannot be negative")
+        sides.append(min(seconds, MAX_EXTEND))
+    return sides[0], sides[1]
+
+
+def _limits(clips: list[dict], clip: dict, span: float) -> tuple[float, float]:
+    """Where this cut has to stop: the file's own ends, and the cuts either side of it."""
+    low, high = 0.0, span
+    for other in clips:
+        if other is clip or other["src"] != clip["src"]:
+            continue
+        if other["out"] <= clip["in"] + 1e-6:
+            low = max(low, other["out"])
+        elif other["in"] >= clip["out"] - 1e-6:
+            high = min(high, other["in"])
+    return low, high
+
+
+def _spans(sources: set[str]) -> dict[str, float]:
+    """Each source file's own length, from the probe cache when it is already there."""
+    spans = {}
+    for src in sources:
+        manifest = probemod.saved(src) or probemod.probe(src)
+        spans[src] = float(manifest.get("duration") or 0.0)
+    return spans
+
+
+def trim_config(name: str, drop, extend=None) -> tuple[dict, Path, Path]:
+    """A finished timeline edited into a new montage: ticked clips out, others lengthened.
+
+    ``extend`` maps a clip id to the seconds to add at its ``start`` and at its ``end``, each
+    kept inside what the source file holds and what the remaining cuts of that file leave free,
+    so lengthening one moment cannot eat a neighbouring one or repeat it.
+    """
     source = _edl_file(name)
     edl = edlmod.load(source)
     clips = edl.get("clips") or []
+    ids = {clip["id"] for clip in clips}
     dropped = {str(item) for item in drop or ()}
-    if not dropped:
-        raise ValueError("tick at least one clip to drop")
+    asks: dict[str, tuple[float, float]] = {}
+    for clip_id, asked in (extend or {}).items():
+        sides = _sides(asked, clip_id)
+        if any(sides):  # a box left at 0 is no ask
+            asks[str(clip_id)] = sides
+    unknown = (dropped | set(asks)) - ids
+    if unknown:
+        raise ValueError(f"no clip {', '.join(sorted(unknown))} in {source.name}")
+    if dropped & set(asks):
+        raise ValueError("a clip that is ticked to drop cannot also be lengthened")
+    if not dropped and not asks:
+        raise ValueError("tick a clip to drop, or ask for more seconds from one")
     kept = [dict(clip) for clip in clips if clip["id"] not in dropped]
     if not kept:
         raise ValueError("every clip was ticked; keep at least one")
+    grown = 0
+    if asks:
+        spans = _spans({clip["src"] for clip in kept if clip["id"] in asks})
+        granted = wanted = 0.0
+        for clip in kept:
+            sides = asks.get(clip["id"])
+            if not sides:
+                continue
+            low, high = _limits(kept, clip, spans.get(clip["src"], 0.0))
+            start, end = _lengthened(clip, sides[0], sides[1], low, high)
+            wanted += sum(sides)
+            if end - start <= clip["dur"] + 1e-6:  # hemmed in at both ends
+                log(f"clip {clip['id']}: no room to lengthen {clip['dur']:.1f}s either way")
+                continue
+            granted += (end - start) - clip["dur"]
+            clip["in"], clip["out"] = start, end
+            clip["dur"] = round(end - start, 3)
+            grown += 1
+        if not dropped and not grown:
+            raise ValueError("no clip could be lengthened: the footage already ends there")
+        if grown and wanted - granted > 0.05:
+            log(f"{granted:.1f}s of the {wanted:.1f}s asked for fit: the rest would leave "
+                "the file or run into another cut of it")
     for index, clip in enumerate(kept):
         clip["id"] = f"c{index:02d}"
     stem = source.name.removesuffix(".edl.json")
@@ -548,8 +638,13 @@ def trim_config(name: str, drop) -> tuple[dict, Path, Path]:
         number += 1  # every rebuild is its own file: the earlier cuts stay untouched
     out = VIDEO_DIR / f"{base}_v{number}.mp4"
     timeline = JSON_DIR / f"{base}_v{number}.edl.json"
+    edits = []
+    if dropped:
+        edits.append(f"dropped {len(clips) - len(kept)} clip(s)")
+    if grown:
+        edits.append(f"extended {grown} clip(s)")
     meta = dict(edl.get("meta") or {})
-    meta["trimmed"] = f"dropped {len(clips) - len(kept)} clip(s) from {source.name}"
+    meta["trimmed"] = f"{' and '.join(edits)} from {source.name}"
     return {**edl, "clips": kept, "meta": meta}, out, timeline
 
 
@@ -750,10 +845,11 @@ class Job:
         self._bound_days(jobs)
         threading.Thread(target=self._work, args=(jobs, music), daemon=True).start()
 
-    def start_trim(self, edl: dict, out: Path, timeline: Path) -> None:
-        """Render a timeline with clips removed through the same pane, as its own job."""
+    def start_trim(self, edl: dict, out: Path, timeline: Path,
+                   label: str = "trimmed") -> None:
+        """Render an edited timeline through the same pane, as its own job."""
         self._begin()
-        threading.Thread(target=self._trim_work, args=(edl, out, timeline),
+        threading.Thread(target=self._trim_work, args=(edl, out, timeline, label),
                          daemon=True).start()
 
     def _work(self, jobs: list[dict], music: str | None) -> None:
@@ -812,13 +908,13 @@ class Job:
             self._settle_days(current, "failed")
             self._publish(parts, names, made, asked, "error", error=str(exc))
 
-    def _trim_work(self, edl: dict, out: Path, timeline: Path) -> None:
-        """Write the trimmed timeline, render it, and hand the page the new file."""
+    def _trim_work(self, edl: dict, out: Path, timeline: Path, label: str) -> None:
+        """Write the edited timeline, render it, and hand the page the new file."""
         try:
-            log(f"--- {len(edl['clips'])} clip(s) with the ticked ones dropped")
+            log(f"--- {edl['meta'].get('trimmed') or 'edited'}")
             path = edlmod.save(edl, timeline)
             output = rendermod.render(edl, out)
-            part = {"label": "trimmed", "montage": 1, "of": 1,
+            part = {"label": label, "montage": 1, "of": 1,
                     "clips": len(edl["clips"]), "duration": edlmod.duration(edl),
                     "target": float(edl.get("target") or 0.0),
                     "output": Path(str(output)).name, "edl": str(path)}
@@ -1023,8 +1119,10 @@ PAGE = """<!doctype html>
   #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:2px 0; }
   .editor { margin-top:10px; }
   .cliplist { max-height:330px; overflow:auto; margin:8px 0; }
-  .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto;
+  .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto auto;
     gap:8px; align-items:center; padding:3px 0; cursor:pointer; }
+  .cliprow .exts { display:flex; gap:4px; }
+  .cliprow .ext { width:66px; }
   .cliprow img { width:96px; height:54px; object-fit:cover; border-radius:4px; background:#8882; }
   .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   /* the month's days, with its Spread button beside them instead of below */
@@ -1529,8 +1627,8 @@ async function toggleEditor(edl, card) {
   box.textContent = "";
   const head = document.createElement("div");
   head.className = "muted";
-  head.textContent = "Tick the clips that do not fit the story, then rebuild. " +
-    "The new montage is written as a new file; the original stays.";
+  head.textContent = "Tick the clips that do not fit, and add seconds to the ones cut " +
+    "short, then rebuild. The new montage is written as a new file; the original stays.";
   const list = document.createElement("div");
   list.className = "cliplist";
   const foot = document.createElement("div");
@@ -1539,13 +1637,15 @@ async function toggleEditor(edl, card) {
   count.className = "muted";
   const rebuild = document.createElement("button");
   rebuild.className = "primary";
-  rebuild.textContent = "Rebuild without ticked clips";
-  const drops = new Set();
+  rebuild.textContent = "Rebuild as a new version";
+  const drops = new Set();   // clip ids ticked away
+  const longer = new Map();  // clip id -> seconds asked for, never zero
   const sync = () => {
-    count.textContent = drops.size
-      ? drops.size + " of " + data.clips.length + " clip(s) ticked"
-      : "nothing ticked yet";
-    rebuild.disabled = !drops.size;
+    const said = [];
+    if (drops.size) said.push(drops.size + " to drop");
+    if (longer.size) said.push(longer.size + " longer");
+    count.textContent = said.length ? said.join(" \u00b7 ") : "nothing changed yet";
+    rebuild.disabled = !said.length;
   };
   data.clips.forEach((clip) => {
     const row = document.createElement("label");
@@ -1564,15 +1664,41 @@ async function toggleEditor(edl, card) {
     nm.className = "cname"; nm.textContent = clip.name; nm.title = clip.name;
     const when = document.createElement("span");
     when.className = "muted";
-    when.textContent = clock(clip.in) + " \u00b7 " + clip.dur.toFixed(1) + "s";
-    row.append(tick, img, pos, nm, when);
+    const say = (add) => {  // a ceiling, not a promise: the file and its neighbours can cut it
+      when.textContent = clock(clip.in) + " \u00b7 " + clip.dur.toFixed(1) + "s" +
+        (add ? " \u2192 up to " + (clip.dur + add).toFixed(1) + "s" : "");
+    };
+    const exts = document.createElement("span");
+    exts.className = "exts";
+    const changed = () => {
+      const asked = { start: Math.max(0, Number(exts.children[0].value) || 0),
+                      end: Math.max(0, Number(exts.children[1].value) || 0) };
+      if (asked.start || asked.end) longer.set(clip.id, asked); else longer.delete(clip.id);
+      say(asked.start + asked.end);
+      sync();
+    };
+    const box = (side, hint) => {  // one box per end: the head and the tail are not alike
+      const el = document.createElement("input");
+      el.type = "number"; el.className = "ext"; el.dataset.side = side;
+      el.step = "0.5"; el.value = "0"; el.min = "0"; el.max = "30";
+      el.title = hint;
+      el.onclick = (event) => event.stopPropagation();  // the row's tick was not clicked
+      el.oninput = changed;
+      return el;
+    };
+    const room = "as far as the file and the cuts beside it allow";
+    exts.append(box("start", "seconds to add before this cut, " + room),
+                box("end", "seconds to add after this cut, " + room));
+    say(0);
+    row.append(tick, img, pos, nm, when, exts);
     list.append(row);
   });
   rebuild.onclick = async () => {
     rebuild.disabled = true;
     setState("starting the new cut\u2026");
     try {
-      await post("/api/trim", { edl: data.edl, drop: [...drops] });
+      await post("/api/trim", { edl: data.edl, drop: [...drops],
+                                extend: Object.fromEntries(longer) });
       working = true;
       syncActions();
       poll();
@@ -1953,7 +2079,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if trim:
                 edl, out, timeline = trim_config(payload.get("edl") or "",
-                                                 payload.get("drop") or [])
+                                                 payload.get("drop") or [],
+                                                 payload.get("extend") or {})
             else:
                 jobs, music = run_config(payload)
         except (ValueError, OSError) as exc:
@@ -1963,7 +2090,8 @@ class Handler(BaseHTTPRequestHandler):
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
         JSON_DIR.mkdir(parents=True, exist_ok=True)
         if trim:
-            JOB.start_trim(edl, out, timeline)
+            JOB.start_trim(edl, out, timeline,
+                           "trimmed" if payload.get("drop") else "extended")
             return self._json({"state": "running", "output": out.name})
         JOB.start(jobs, music)
         self._json({"state": "running"})
