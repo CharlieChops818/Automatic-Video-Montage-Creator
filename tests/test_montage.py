@@ -865,7 +865,6 @@ class ExtendTest(unittest.TestCase):
             for extend, drop in (({}, []),
                                  ({"c00": {"start": 0, "end": 0}}, []),
                                  ({"c00": 2.0}, []),  # a bare number names no end
-                                 ({"c00": {"end": -1}}, []),
                                  ({"c00": {"end": "lots"}}, []),
                                  ({"c99": {"end": 1}}, []),
                                  ({"c00": {"end": 1}}, ["c00"]),
@@ -876,13 +875,105 @@ class ExtendTest(unittest.TestCase):
     def test_the_editor_offers_a_box_per_end(self):
         self.assertIn('box("start"', gui.PAGE)
         self.assertIn('box("end"', gui.PAGE)
-        self.assertIn("exts.children[0]", gui.PAGE)  # the head box, and its tail beside it
-        self.assertIn("const room = (clip) =>", gui.PAGE)  # the row counts the room, not the ask
-        self.assertIn("Math.min(asked.start, space.start)", gui.PAGE)
-        self.assertIn("clip.dur + gain", gui.PAGE)
+        self.assertIn('el.min = "-30"', gui.PAGE)  # a box takes seconds back too
+        self.assertIn("extend: Object.fromEntries(longer)", gui.PAGE)  # the asks go as one map
+
+    def test_every_row_is_painted_from_one_planned_timeline(self):
+        """One window per cut, shared by its figure and the neighbour that may move into it."""
+        self.assertIn("const MIN_KEEP = 1.0", gui.PAGE)  # a cut never gives itself away
+        self.assertIn("const plan = () =>", gui.PAGE)
+        self.assertIn("Math.abs(reach - clip.dur)", gui.PAGE)  # the arrow either way
         self.assertNotIn("up to ", gui.PAGE)  # no ceiling left now the room is known
         self.assertIn("paints.forEach((paint) => paint())", gui.PAGE)  # a drop repaints its neighbours
-        self.assertIn("extend: Object.fromEntries(longer)", gui.PAGE)
+
+    def test_a_row_plays_the_seconds_it_will_keep_from_the_source(self):
+        """The figure says how long; the player says what those seconds are, before a rebuild."""
+        self.assertIn('const url = "/source/" + encodeURIComponent(data.edl) + "/" + clip.id',
+                      gui.PAGE)
+        self.assertIn("player.currentTime >= stop", gui.PAGE)  # it stops at the cut's end
+        self.assertIn("hear.disabled = drops.has(clip.id)", gui.PAGE)  # a ticked cut keeps nothing
+        self.assertIn("will not play in the browser", gui.PAGE)  # a codec it cannot decode
+
+    def test_a_cut_that_gives_room_back_moves_first_for_the_one_that_grows(self):
+        """The whole point of a negative ask: hand the seconds to the cut beside it, once."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = str(folder / "a.mp4")
+            name, _ = self._timeline(folder, [{"src": src, "in": 5.0, "out": 7.0},
+                                              {"src": src, "in": 8.0, "out": 10.0}])
+            edl, _, _ = self._edit(folder, name, src,
+                                   {"c00": {"end": 3.0}, "c01": {"start": -2.0}})
+        first, second = edl["clips"]
+        self.assertEqual((first["in"], first["out"]), (5.0, 9.0))  # 1s of room, and 2s handed over
+        self.assertEqual((second["in"], second["out"]), (9.0, 10.0))  # it keeps a clip's worth
+        self.assertEqual(edl["meta"]["trimmed"],
+                         "extended 1 clip(s) and shortened 1 clip(s) "
+                         "from 2020-05_spread.edl.json")
+
+    def test_a_cut_gives_back_no_more_than_a_clip(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder)  # one cut, 5.0-7.0
+            edl, _, _ = self._edit(folder, name, src, {"c00": {"start": -9.0, "end": -9.0}})
+        clip = edl["clips"][0]
+        self.assertEqual((clip["in"], clip["out"], clip["dur"]), (6.0, 7.0, 1.0))
+        self.assertEqual(edl["meta"]["trimmed"],
+                         "shortened 1 clip(s) from 2020-05_spread.edl.json")
+
+    def test_a_cut_already_shorter_than_a_clip_keeps_itself(self):
+        """A negative ask must never lengthen a cut: the floor cannot reach back past its head."""
+        rows = [{"src": "a.mp4", "in": 5.0, "out": 5.6},  # 0.6s, shorter than MIN_KEEP
+                {"src": "a.mp4", "in": 6.0, "out": 8.0}]
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder, [{**r, "src": str(folder / "a.mp4")}
+                                                for r in rows])
+            edl, _, _ = self._edit(folder, name, src,
+                                   {"c00": {"start": -0.5}, "c01": {"start": 1.0}})
+        first, second = edl["clips"]
+        self.assertEqual((first["in"], first["out"], first["dur"]), (5.0, 5.6, 0.6))
+        self.assertEqual((second["in"], second["out"]), (5.6, 8.0))  # the 0.4s it could take
+
+    def test_a_growing_side_never_moves_the_other(self):
+        """A negative end and a positive start stay their own: neither borrows from the other."""
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, src = self._timeline(folder)
+            edl, _, _ = self._edit(folder, name, src, {"c00": {"start": 2.0, "end": -0.5}})
+        clip = edl["clips"][0]
+        self.assertEqual((clip["in"], clip["out"], clip["dur"]), (3.0, 6.5, 3.5))
+
+    def test_an_ask_with_no_room_anywhere_is_a_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            src = str(folder / "a.mp4")
+            name, _ = self._timeline(folder, [{"src": src, "in": 0.0, "out": 2.0}])
+            with self.assertRaises(ValueError) as caught:
+                self._edit(folder, name, src, {"c00": {"end": 2.0}}, span=2.0)
+        self.assertIn("nothing would move", str(caught.exception))
+
+    def test_the_source_beside_a_cut_is_the_footage_itself(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name, _ = self._timeline(folder)
+            with mock.patch.object(gui, "JSON_DIR", folder):
+                path = gui.source_file(name, "c00")
+            self.assertEqual(path.name, "a.mp4")  # the footage itself, not the montage
+            self.assertEqual(path.read_bytes(), b"x")
+
+    def test_a_cut_that_cannot_be_played_says_so(self):
+        """A deleted file and a clip the timeline does not hold are messages, not crashes."""
+        for clip_id, unlink, want in (("c00", True, "cannot be played back"),
+                                      ("c99", False, "no clip c99")):
+            with self.subTest(clip=clip_id), tempfile.TemporaryDirectory() as td:
+                folder = Path(td)
+                name, _ = self._timeline(folder)
+                if unlink:
+                    (folder / "a.mp4").unlink()
+                with mock.patch.object(gui, "JSON_DIR", folder):
+                    with self.assertRaises(ValueError) as caught:
+                        gui.source_file(name, clip_id)
+                self.assertIn(want, str(caught.exception))
 
 
 class StaleLastBuildTest(unittest.TestCase):

@@ -228,18 +228,24 @@ trimmed carries on that same series, so the second pass is `<name>_v3.mp4`, not
 `<name>_v2_v2.mp4`. Thumbnails are cached in `cache/thumbs/`.
 
 The two seconds boxes lengthen a cut that the scoring stopped too early: the first adds time
-before the cut, the second after it, and either can be left at 0. The row shows the length the
+before the cut, the second after it, and either can be left at 0. A negative number does the
+opposite: it takes seconds back from that end and frees them for the cut of the same file beside
+it, since a cut that gives room back is measured first. A cut keeps a second of itself -- all of
+it, if it is shorter than that -- so what it hands over still belongs to a clip; both rows show
+their new length before you press, and 0 puts the boundary back. The row shows the length the
 rebuild will reach (`1.8s → 3.8s`), and the rebuild writes the same `<name>_vN` pair. That figure
 is measured, not estimated: the row knows how long the file is and where the cuts of it either
 side begin and end, so it stops short of what the footage cannot give -- and it moves when you
 tick a neighbouring cut away, since its gap is then free -- while the log names any ask that did
-not fit. Each end keeps its own ask -- a side with no room stays where it is rather than borrowing
-from the other, so lengthening the head never moves the tail -- and either way the cut is held
-inside what the source file holds and clear of the other cuts of that same file, so one moment
-never eats or repeats its neighbour. Only extended cuts are re-encoded -- their clip-cache parts
-have new in/out points, every other part is reused -- and a cut with no room left anywhere keeps
-its length. Ticking a cut to drop and asking it for seconds at once is refused rather than
-guessed at.
+not fit. A row's ▸ plays exactly those seconds from the source file, in the player under the
+list, so you hear what you are adding before a rebuild spends anything; a file whose codec the
+browser cannot decode says so there instead. Each end keeps its own ask -- a side with no room
+stays where it is rather than borrowing from the other, so lengthening the head never moves the
+tail -- and either way the cut is held inside what the source file holds and clear of the other
+cuts of that same file, so one moment never eats or repeats its neighbour. Only cuts whose in or
+out moved are re-encoded -- their clip-cache parts have new in/out points, every other part is
+reused -- and a cut with no room left anywhere keeps its length. Ticking a cut to drop and asking
+it for seconds at once is refused rather than guessed at.
 
 *Random montage* (beside *Build montage*) draws ten files at random from those the folder has
 already had signals scanned for, takes six seconds from each and renders 60 s as

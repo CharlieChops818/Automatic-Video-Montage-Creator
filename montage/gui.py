@@ -541,22 +541,36 @@ def clips_view(name: str) -> dict:
 # of ``spread_v2_v2`` heals back into the one series rather than growing it.
 TRIMMED = re.compile(r"(?:_v\d+)*_v(\d+)$")
 MAX_EXTEND = 30.0  # one clip of one edit, in seconds: past this the ask is a new montage
+MIN_KEEP = 1.0     # what a cut keeps of itself when it gives room back: less is a sliver
 
 
-def _lengthened(clip: dict, start: float, end: float,
-                low: float, high: float) -> tuple[float, float]:
-    """The cut's in/out moved outward by what each end asked for, where the footage allows.
+def _window(clip: dict, start: float, end: float,
+            low: float, high: float) -> tuple[float, float]:
+    """The cut's in/out moved by what each end asked for: outward, or back into itself.
 
-    Each end keeps its own ask: a side with no room left stays where it is instead of
-    borrowing from the other, so lengthening the head never moves the tail.
+    A growing side stops at the room it has instead of borrowing from the other, so lengthening
+    the head never moves the tail. A side that gives room back keeps MIN_KEEP of the cut, so the
+    seconds it hands its neighbour still belong to a clip; a cut already shorter than that keeps
+    itself, since a negative ask must never lengthen one.
     """
-    head = clip["in"] - min(start, max(0.0, clip["in"] - low))
-    tail = clip["out"] + min(end, max(0.0, high - clip["out"]))
+    head, tail = clip["in"], clip["out"]
+    keep = min(MIN_KEEP, tail - head)
+    if start >= 0:
+        head -= min(start, max(0.0, head - low))
+    else:
+        head = min(clip["in"] - start, tail - keep)
+    if end >= 0:
+        tail += min(end, max(0.0, high - tail))
+    else:
+        tail = max(tail + end, head + keep)
     return round(head, 3), round(tail, 3)
 
 
 def _sides(asked, clip_id) -> tuple[float, float]:
-    """What one clip was asked to gain at its start and at its end, in seconds."""
+    """What one clip was asked to gain at its start and at its end, in seconds.
+
+    A negative ask is a cut made shorter: it gives those seconds back to the cuts beside it.
+    """
     if not isinstance(asked, dict):
         raise ValueError(f"clip {clip_id}: ask per end with start and/or end, not {asked!r}")
     sides = []
@@ -565,9 +579,7 @@ def _sides(asked, clip_id) -> tuple[float, float]:
             seconds = float(asked.get(side) or 0.0)
         except (TypeError, ValueError):
             raise ValueError(f"clip {clip_id} {side}: {asked.get(side)!r} is not seconds")
-        if seconds < 0:
-            raise ValueError(f"clip {clip_id} {side}: seconds cannot be negative")
-        sides.append(min(seconds, MAX_EXTEND))
+        sides.append(max(-MAX_EXTEND, min(seconds, MAX_EXTEND)))
     return sides[0], sides[1]
 
 
@@ -617,33 +629,43 @@ def trim_config(name: str, drop, extend=None) -> tuple[dict, Path, Path]:
     if dropped & set(asks):
         raise ValueError("a clip that is ticked to drop cannot also be lengthened")
     if not dropped and not asks:
-        raise ValueError("tick a clip to drop, or ask for more seconds from one")
+        raise ValueError("tick a clip to drop, or ask for more seconds from one "
+                         "(a negative number gives some back)")
     kept = [dict(clip) for clip in clips if clip["id"] not in dropped]
     if not kept:
         raise ValueError("every clip was ticked; keep at least one")
-    grown = 0
+    grown = shrunk = 0
     if asks:
         spans = _spans({clip["src"] for clip in kept if clip["id"] in asks})
-        granted = wanted = 0.0
-        for clip in kept:
-            sides = asks.get(clip["id"])
-            if not sides:
-                continue
+        asked_for = granted = given_back = 0.0
+        # A cut that gives room back moves first, so the cut that grows into that room sees it.
+        order = [c for c in kept if c["id"] in asks and min(asks[c["id"]]) < 0]
+        order += [c for c in kept if c["id"] in asks and min(asks[c["id"]]) >= 0]
+        for clip in order:
+            sides = asks[clip["id"]]
             low, high = _limits(kept, clip, spans.get(clip["src"], 0.0))
-            start, end = _lengthened(clip, sides[0], sides[1], low, high)
-            wanted += sum(sides)
-            if end - start <= clip["dur"] + 1e-6:  # hemmed in at both ends
-                log(f"clip {clip['id']}: no room to lengthen {clip['dur']:.1f}s either way")
+            head, tail = _window(clip, sides[0], sides[1], low, high)
+            was_in, was_out, was = clip["in"], clip["out"], clip["dur"]
+            if abs(head - was_in) < 1e-6 and abs(tail - was_out) < 1e-6:  # hemmed in
+                log(f"clip {clip['id']}: no room to move {was:.1f}s either way")
                 continue
-            granted += (end - start) - clip["dur"]
-            clip["in"], clip["out"] = start, end
-            clip["dur"] = round(end - start, 3)
-            grown += 1
-        if not dropped and not grown:
-            raise ValueError("no clip could be lengthened: the footage already ends there")
-        if grown and wanted - granted > 0.05:
-            log(f"{granted:.1f}s of the {wanted:.1f}s asked for fit: the rest would leave "
+            clip["in"], clip["out"] = head, tail
+            clip["dur"] = round(tail - head, 3)
+            if clip["dur"] > was:
+                grown += 1
+            else:
+                shrunk += 1
+            asked_for += sum(side for side in sides if side > 0)
+            granted += max(0.0, clip["dur"] - was)
+            given_back += max(0.0, was - clip["dur"])
+        if not dropped and not grown and not shrunk:
+            raise ValueError("nothing would move: the footage ends there, or the cut is already "
+                             "down to a clip")
+        if granted and asked_for - granted > 0.05:
+            log(f"{granted:.1f}s of the {asked_for:.1f}s asked for fit: the rest would leave "
                 "the file or run into another cut of it")
+        if given_back > 0.05:
+            log(f"{given_back:.1f}s given back by {shrunk} cut(s), free for the cuts beside them")
     for index, clip in enumerate(kept):
         clip["id"] = f"c{index:02d}"
     stem = source.name.removesuffix(".edl.json")
@@ -660,17 +682,33 @@ def trim_config(name: str, drop, extend=None) -> tuple[dict, Path, Path]:
         edits.append(f"dropped {len(clips) - len(kept)} clip(s)")
     if grown:
         edits.append(f"extended {grown} clip(s)")
+    if shrunk:
+        edits.append(f"shortened {shrunk} clip(s)")
     meta = dict(edl.get("meta") or {})
     meta["trimmed"] = f"{' and '.join(edits)} from {source.name}"
     return {**edl, "clips": kept, "meta": meta}, out, timeline
 
 
-def _thumb(edl_name: str, clip_id: str) -> Path:
-    """One frame from a clip of a timeline, cached so a rebuild does not re-extract it."""
+def _cut(edl_name: str, clip_id: str) -> dict:
+    """One cut of a timeline, found by the id the page was given."""
     clip = next((c for c in edlmod.load(_edl_file(edl_name)).get("clips") or []
                  if c["id"] == clip_id), None)
     if clip is None:
         raise ValueError(f"no clip {clip_id} in {edl_name}")
+    return clip
+
+
+def source_file(edl_name: str, clip_id: str) -> Path:
+    """The footage one cut came from: what the panel plays instead of guessing at the ask."""
+    path = Path(_cut(edl_name, clip_id)["src"])
+    if not path.is_file():
+        raise ValueError(f"{path.name} is gone; that cut cannot be played back")
+    return path
+
+
+def _thumb(edl_name: str, clip_id: str) -> Path:
+    """One frame from a clip of a timeline, cached so a rebuild does not re-extract it."""
+    clip = _cut(edl_name, clip_id)
     folder = CACHE_DIR / "thumbs"
     out = folder / f"{hashkey('thumb1', clip['src'], clip['in'])}.jpg"
     if not out.exists():
@@ -1136,10 +1174,13 @@ PAGE = """<!doctype html>
   #sel .row { justify-content:space-between; border-bottom:1px solid var(--line); padding:2px 0; }
   .editor { margin-top:10px; }
   .cliplist { max-height:330px; overflow:auto; margin:8px 0; }
-  .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto auto;
+  .cliprow { display:grid; grid-template-columns:auto auto 40px minmax(0,1fr) auto auto auto;
     gap:8px; align-items:center; padding:3px 0; cursor:pointer; }
   .cliprow .exts { display:flex; gap:4px; }
   .cliprow .ext { width:66px; }
+  .cliprow .play { width:26px; height:26px; padding:0; font-size:13px; line-height:1; }
+  .playing { margin:8px 0; }
+  .playing video { width:100%; max-height:280px; background:#000; border-radius:4px; }
   .cliprow img { width:96px; height:54px; object-fit:cover; border-radius:4px; background:#8882; }
   .cname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   /* the month's days, with its Spread button beside them instead of below */
@@ -1645,7 +1686,9 @@ async function toggleEditor(edl, card) {
   const head = document.createElement("div");
   head.className = "muted";
   head.textContent = "Tick the clips that do not fit, and add seconds to the ones cut " +
-    "short, then rebuild. The new montage is written as a new file; the original stays.";
+    "short, then rebuild. A negative number takes seconds back and frees them for the cut " +
+    "beside it: the rows show what each cut will be. The new montage is written as a new file; " +
+    "the original stays.";
   const list = document.createElement("div");
   list.className = "cliplist";
   const foot = document.createElement("div");
@@ -1658,28 +1701,77 @@ async function toggleEditor(edl, card) {
   const drops = new Set();   // clip ids ticked away
   const longer = new Map();  // clip id -> seconds asked for at each end, never both zero
   const paints = [];         // every row's length line, so a tick repaints its neighbours too
-  // What the rebuild leaves a cut at each end: the file's own ends, and the remaining cuts of
-  // that file either side -- the same rule as the server's _limits, so the figure is what will
-  // render. A cut ticked away leaves its gap to the cuts beside it.
-  const room = (clip) => {
-    let low = 0, high = clip.span;
-    data.clips.forEach((other) => {
-      if (other === clip || other.src !== clip.src || drops.has(other.id)) return;
-      if (other.out <= clip.in + 1e-6) low = Math.max(low, other.out);
-      else if (other.in >= clip.out - 1e-6) high = Math.min(high, other.in);
-    });
-    return { start: Math.max(0, clip.in - low), end: Math.max(0, high - clip.out) };
+  const MIN_KEEP = 1.0;  // what a cut keeps of itself when it gives room back
+  // What every row will render as: the asks applied in the order the rebuild applies them, a cut
+  // that gives room back moving first so the cut that grows into that room sees it. The same rule
+  // as the server's _limits and _window, so a figure is what it will render.
+  let planned = null;  // the windows, until an ask or a tick changes them
+  const plan = () => {
+    if (planned) return planned;
+    const kept = data.clips.filter((clip) => !drops.has(clip.id));
+    const win = new Map(kept.map((clip) => [clip, { start: clip.in, end: clip.out }]));
+    const room = (clip) => {  // the file's own ends, and the kept cuts of it either side
+      let low = 0, high = clip.span;
+      kept.forEach((other) => {
+        if (other === clip || other.src !== clip.src) return;
+        const edge = win.get(other);
+        if (edge.end <= clip.in + 1e-6) low = Math.max(low, edge.end);
+        else if (edge.start >= clip.out - 1e-6) high = Math.min(high, edge.start);
+      });
+      return { start: Math.max(0, clip.in - low), end: Math.max(0, high - clip.out) };
+    };
+    const move = (clip) => {  // that cut's ends, out into its room or back into itself
+      const asked = longer.get(clip.id), was = win.get(clip), space = room(clip);
+      if (!asked) return;
+      const keep = Math.min(MIN_KEEP, clip.dur);  // a cut shorter than that keeps itself
+      was.start = asked.start >= 0 ? clip.in - Math.min(asked.start, space.start)
+                                   : Math.min(clip.in - asked.start, clip.out - keep);
+      was.end = asked.end >= 0 ? clip.out + Math.min(asked.end, space.end)
+                               : Math.max(clip.out + asked.end, was.start + keep);
+    };
+    const gives = (clip) => { const asked = longer.get(clip.id);
+                              return asked && (asked.start < 0 || asked.end < 0); };
+    kept.filter(gives).forEach(move);
+    kept.forEach(move);
+    planned = win;
+    return win;
   };
   const say = (clip, when) => {  // the length the rebuild will reach, not just what was asked
-    const asked = longer.get(clip.id), space = room(clip);
-    const gain = asked ? Math.min(asked.start, space.start) + Math.min(asked.end, space.end) : 0;
+    const win = plan().get(clip), reach = win ? win.end - win.start : clip.dur;
     when.textContent = clock(clip.in) + " \u00b7 " + clip.dur.toFixed(1) + "s" +
-      (gain > 0 ? " \u2192 " + (clip.dur + gain).toFixed(1) + "s" : "");
+      (Math.abs(reach - clip.dur) > 1e-6 ? " \u2192 " + reach.toFixed(1) + "s" : "");
   };
+  const playing = document.createElement("div");  // the asked seconds, from the source file
+  playing.className = "playing"; playing.hidden = true;
+  const caption = document.createElement("div");
+  caption.className = "muted";
+  const player = document.createElement("video");
+  player.controls = true; player.preload = "metadata"; player.playsInline = true;
+  let stop = 0;  // where the rebuilt clip ends, so the preview never runs on past it
+  player.ontimeupdate = () => { if (player.currentTime >= stop) player.pause(); };
+  player.onerror = () => {
+    caption.textContent = "this file will not play in the browser; the rebuild can still cut it";
+  };
+  const play = (clip) => {
+    const win = plan().get(clip) || { start: clip.in, end: clip.out };
+    const { start, end } = win;
+    const url = "/source/" + encodeURIComponent(data.edl) + "/" + clip.id;
+    caption.textContent = "playing #" + clip.index + " \u00b7 " + clock(start) + "\u2013" +
+      clock(end) + " of " + clip.name + ": the seconds the rebuild will keep";
+    playing.hidden = false;
+    stop = end;
+    const jump = () => { player.currentTime = start; player.play(); };
+    if (player.dataset.url === url && player.readyState >= 1) return jump();
+    player.dataset.url = url;  // one player: a second row only costs the seek
+    player.src = url;
+    player.onloadedmetadata = jump;
+  };
+  playing.append(caption, player);
   const sync = () => {
+    planned = null;  // the asks or the ticks changed what the rows will render
     const said = [];
     if (drops.size) said.push(drops.size + " to drop");
-    if (longer.size) said.push(longer.size + " longer");
+    if (longer.size) said.push(longer.size + " to move");
     count.textContent = said.length ? said.join(" \u00b7 ") : "nothing changed yet";
     rebuild.disabled = !said.length;
     paints.forEach((paint) => paint());
@@ -1704,26 +1796,34 @@ async function toggleEditor(edl, card) {
     const exts = document.createElement("span");
     exts.className = "exts";
     const changed = () => {
-      const asked = { start: Math.max(0, Number(exts.children[0].value) || 0),
-                      end: Math.max(0, Number(exts.children[1].value) || 0) };
+      const asked = { start: Number(exts.children[0].value) || 0,
+                      end: Number(exts.children[1].value) || 0 };
       if (asked.start || asked.end) longer.set(clip.id, asked); else longer.delete(clip.id);
       sync();
     };
     const box = (side, hint) => {  // one box per end: the head and the tail are not alike
       const el = document.createElement("input");
       el.type = "number"; el.className = "ext"; el.dataset.side = side;
-      el.step = "0.5"; el.value = "0"; el.min = "0"; el.max = "30";
+      el.step = "0.5"; el.value = "0"; el.min = "-30"; el.max = "30";
       el.title = hint;
       el.onclick = (event) => event.stopPropagation();  // the row's tick was not clicked
       el.oninput = changed;
       return el;
     };
     const limit = "as far as the file and the cuts beside it allow";
-    exts.append(box("start", "seconds to add before this cut, " + limit),
-                box("end", "seconds to add after this cut, " + limit));
-    paints.push(() => say(clip, when));
-    say(clip, when);
-    row.append(tick, img, pos, nm, when, exts);
+    exts.append(box("start", "seconds to add before this cut (negative gives some back), " + limit),
+                box("end", "seconds to add after this cut (negative gives some back), " + limit));
+    const hear = document.createElement("button");  // the seconds on offer, before committing
+    hear.type = "button"; hear.className = "play"; hear.textContent = "\u25b8";
+    const hint = "play the seconds this cut will keep, from the source file";
+    hear.title = hint;
+    hear.onclick = (event) => { event.preventDefault(); play(clip); };
+    paints.push(() => {
+      say(clip, when);
+      hear.disabled = drops.has(clip.id);  // a ticked cut keeps nothing to hear
+      hear.title = hear.disabled ? "this cut is ticked to drop" : hint;
+    });
+    row.append(tick, img, pos, nm, when, exts, hear);
     list.append(row);
   });
   rebuild.onclick = async () => {
@@ -1742,7 +1842,7 @@ async function toggleEditor(edl, card) {
   };
   sync();
   foot.append(count, rebuild);
-  box.append(head, list, foot);
+  box.append(head, list, playing, foot);
 }
 
 async function checkEnv() {
@@ -2081,6 +2181,11 @@ class Handler(BaseHTTPRequestHandler):
                 if len(parts) == 4 and parts[3].endswith(".jpg"):
                     image = _thumb(unquote(parts[2]), unquote(parts[3][:-4]))
                     return self._body(image.read_bytes(), "image/jpeg")
+            if url.path.startswith("/source/"):
+                parts = url.path.split("/")  # "", "source", <edl>, <clip>
+                if len(parts) == 4:
+                    return self._media(source_file(unquote(parts[2]), unquote(parts[3])),
+                                       "video/mp4")
             if url.path == "/api/status":
                 return self._json({**JOB.snapshot(), "scan": SCAN.snapshot()})
             if url.path == "/api/browse":
@@ -2123,8 +2228,13 @@ class Handler(BaseHTTPRequestHandler):
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
         JSON_DIR.mkdir(parents=True, exist_ok=True)
         if trim:
+            # trim_config above already checked every ask, so each value is a dict of seconds
+            grows = any(float(asked.get(side) or 0.0) > 0
+                        for asked in (payload.get("extend") or {}).values()
+                        for side in ("start", "end"))
             JOB.start_trim(edl, out, timeline,
-                           "trimmed" if payload.get("drop") else "extended")
+                           "trimmed" if payload.get("drop") else
+                           "extended" if grows else "shortened")
             return self._json({"state": "running", "output": out.name})
         JOB.start(jobs, music)
         self._json({"state": "running"})
@@ -2145,23 +2255,27 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _output(self, name: str) -> None:
-        """One montage, streamed in chunks and answered range by range.
+        """One finished montage, by name, from the outputs folder alone."""
+        path = (VIDEO_DIR / name).resolve()
+        if path.parent != VIDEO_DIR.resolve() or not path.is_file():
+            return self._json({"error": "not found"}, 404)
+        self._media(path, "video/mp4")
+
+    def _media(self, path: Path, ctype: str) -> None:
+        """One media file, streamed in chunks and answered range by range.
 
         A player opening a 46 MB file reads its header, then seeks; sending the whole file
         for that costs memory on this side and bandwidth on the other. ``Range`` gives it
         just the bytes it asks for, and no request ever loads the file into memory.
         """
-        path = (VIDEO_DIR / name).resolve()
-        if path.parent != VIDEO_DIR.resolve() or not path.is_file():
-            return self._json({"error": "not found"}, 404)
         size = path.stat().st_size
         asked = self.headers.get("Range")
         span = _byte_range(asked, size)
         if asked and span is None:  # a range past the end, or not bytes at all
-            return self._body(b"", "video/mp4", 416, {"Content-Range": f"bytes */{size}"})
+            return self._body(b"", ctype, 416, {"Content-Range": f"bytes */{size}"})
         start, end = span if span else (0, size - 1)
         self.send_response(206 if span else 200)
-        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         if span:
